@@ -17,6 +17,8 @@ The bootstrap verifies upstream source hashes and uses the upstream lockfiles. T
 
 The gateway build applies [the no-redial patch](gateway/webspeak-0.3.3-relay-noredial.patch) to the separately verified upstream server sources and compiles to `.build/gateway/dist/`. Set `WEBSPEAK_RELAY_AUTO_RECONNECT=false` on the dedicated voice relay to disable automatic redials. The unset value preserves upstream behavior. Neither build starts a server.
 
+For the native gateway integration suite, run `npm run gateway:native` and then `npm run test:gateway` after the gateway build. The locked Opus dependency uses a platform-specific binary. Building it from source requires Python, Make, a C++ toolchain and Node headers. Compile and test in the same Linux environment. The suite uses a fake TeamSpeak transport.
+
 ## Protocol and licensing
 
 The accepted Protocol v3 TypeScript sources live in [protocol](protocol). Consumers pin a commit and verify the parent, wire and type files. The v3 bridge preserves its existing v1/v2 negotiation paths. Runtime configuration uses an exact HTTPS parent origin. The sample uses a reserved domain.
