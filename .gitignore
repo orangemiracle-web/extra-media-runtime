@@ -1,0 +1,13 @@
+/upstream/
+/.build/
+/dist/
+/artifacts/
+/third_party/sources/
+node_modules/
+*.tsbuildinfo
+.env
+.env.*
+*.db
+*.sqlite*
+*.key
+*.pem

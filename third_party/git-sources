@@ -1,0 +1,5 @@
+feature-source wasm-feature-detect GoogleChromeLabs/wasm-feature-detect 8bfe6691b0749b53d605f3220f15e68751c4b5b6
+nodes nodes sapphi-red/web-noise-suppressor 1e1e86caca7cb5583aef926ed4b6db3f616b870e
+rnnoise rnnoise shiguredo/rnnoise 0aee43d89c685ccadeca5409cb7adc93462f4bc8
+vue-core vue-core vuejs/core 57545e958ae28ed17aa9e0ed321abcd8dc99f752
+wasm wasm shiguredo/rnnoise-wasm 9a9a1f60b16277734c7e0092c56d67ea60c65b66
