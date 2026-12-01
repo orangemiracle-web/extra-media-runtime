@@ -1,0 +1,5 @@
+# Patch context encodes empty original lines as a single space.
+patches/*.patch whitespace=-blank-at-eol
+gateway/*.patch whitespace=-blank-at-eol
+# Preserve the accepted protocol's corresponding-source bytes.
+protocol/*.ts whitespace=-blank-at-eof
