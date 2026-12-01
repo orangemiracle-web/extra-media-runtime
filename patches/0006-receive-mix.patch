@@ -1,0 +1,373 @@
+diff -ruN original/web/src/composables/useVoiceWebSocket.ts revised/web/src/composables/useVoiceWebSocket.ts
+--- original/web/src/composables/useVoiceWebSocket.ts	2026-11-28 16:01:02.232019965 +0000
++++ revised/web/src/composables/useVoiceWebSocket.ts	2026-11-28 16:04:57.546906888 +0000
+@@ -1,3 +1,4 @@
++import { createRuntimeReceiveMix } from "../voice/runtime-receive-mix.js";
+ import { createRemotePlayback } from "../voice/remote-playback.js";
+ import { createMicrophoneTest } from "../voice/microphone-test.js";
+ import { createMicrophoneCaptureFactory, type MicrophoneCapture, type MicrophoneProcessingSettings } from "../voice/microphone-capture.js";
+@@ -222,16 +223,21 @@
+   const serverInfo = shallowRef<VoiceServerInfo | null>(null);
+   const state = reactive<VoiceState>({ connected: false, connecting: false, reconnecting: false, reconnectAttempt: 0, reconnectFailed: false, tsClientId: 0, error: "", errorCode: "", microphoneError: "", microphoneErrorCode: "", audioNotice: "", audioNoticeCode: "", channelSwitchedChannelId: "" });
+   const pluginSession = ref("");
++  const mixVersion = ref(0);
+   const sessionState = createVoiceSessionState({
+     selfId: () => state.tsClientId,
+     onMemberRemoved(id) {
++      receiveMix?.remove(id);
+       clearSpeaking(id);
+       remotePlayback.clear(id);
+       delete volumes[id];
+       whisperTargetIds.delete(id);
+       if (!whisperTargetIds.size) whisperActive.value = false;
+     },
+-    onMembersChanged: syncKnownMemberVolumes,
++    onMembersChanged() {
++      if (receiveMix) for (const member of members) receiveMix.enroll(member.id);
++      syncKnownMemberVolumes();
++    },
+   });
+   const { members, channels, chatMessages, serverEvents, pokeNotifications } = sessionState;
+   let chatGeneration = 0;
+@@ -356,7 +362,8 @@
+   const MAX_AUDIO_BUFFERED_BYTES = AUDIO_FRAME_BYTES * MAX_AUDIO_BUFFERED_FRAMES;
+   const remotePlayback = createRemotePlayback({
+     getContext: getAudioCtx,
+-    getVolume: clientId => (volumes[clientId] ?? 1) * effectiveOutputVolume(),
++    getVolume: clientId => (receiveMix?.configuredGain(clientId) ?? volumes[clientId] ?? 1) * effectiveOutputVolume(),
++    onNodeChanged: () => { if (receiveMix) mixVersion.value++; },
+     onDecodeError: () => audioDiagnostics.count("decodeErrors"),
+     onDrop: () => audioDiagnostics.count("framesDropped"),
+   });
+@@ -407,6 +414,21 @@
+       onPlaying: syncAudioContextNotice,
+     },
+   });
++  const receiveMix = isolatedRuntime ? createRuntimeReceiveMix({
++    selfId: () => state.tsClientId,
++    current: () => state.connected && directoryReceived.value && ws.value?.readyState === WebSocket.OPEN,
++    peer: () => webrtc.peer,
++    route: requested => {
++      if (!state.connected || ws.value?.readyState !== WebSocket.OPEN) return "unknown";
++      if (requested === "webrtc" && webrtc.active && webrtc.peer?.connectionState === "connected") return "webrtc";
++      if (requested === "wss" && !webrtc.peer && !webrtc.preparingInput && socketAudioObserved.value) return "wss";
++      return "unknown";
++    },
++    updateWss: id => remotePlayback.applyRuntimeVolume(id),
++    wssApplied: id => remotePlayback.gainMatches(id),
++    submit: (id, gain, signal) => commands.sendAndWait("setMemberVolume", {clientId: id, volume: gain}, 8000, signal, true),
++    changed: () => { mixVersion.value++; },
++  }) : null;
+   const audioDiagnostics = createAudioDiagnostics({
+     source() {
+       const socket = ws.value;
+@@ -1130,6 +1152,7 @@
+ 
+   /** All ways a session ends release the same owned media and pending work. */
+   function releaseSessionResources(sendScreenStop = false): void {
++    receiveMix?.clear();
+     directoryReceived.value = false;
+     socketAudioObserved.value = false;
+     rtcAvailable = false;
+@@ -1187,6 +1210,7 @@
+         sendCmd("setMicrophoneMuted", { muted: microphoneMuted.value });
+         screenShare.setIceServers(msg.screenShareIceServers);
+         webRtcStunServer = msg.webRtcStunServer ?? "";
++        receiveMix?.clear();
+         sessionState.connected(msg);
+         applyWhisperState(msg.whisperTargetIds, msg.whisperActive);
+         if (typeof msg.identity === "string" && msg.identity.length <= 8192) {
+@@ -1294,7 +1318,7 @@
+       }
+       case "commandCompleted": {
+         const requestId = typeof msg.requestId === "string" ? msg.requestId : "";
+-        commands.settle(requestId);
++        commands.settle(requestId, undefined, true);
+         break;
+       }
+       case "error":
+@@ -1567,6 +1591,17 @@
+ 
+   return {
+     directoryReceived, socketAudioObserved,
++    runtimeMemberId(id: number) {
++      return receiveMix!.publicId(id);
++    },
++    runtimeReceiveMix(id: number, route: "unknown" | "webrtc" | "wss") {
++      void mixVersion.value;
++      return receiveMix!.snapshot(id, route);
++    },
++    setRuntimeMixTransport(route: "unknown" | "webrtc" | "wss") { receiveMix!.setTransport(route); },
++    setRuntimeMemberReceive(handle: string, change: {gain: number} | {muted: boolean}, signal: AbortSignal, route: "unknown" | "webrtc" | "wss") {
++      return receiveMix!.change(handle, change, signal, route);
++    },
+     runtimeNoiseSuppression() {
+       const track = micStream?.getAudioTracks()[0];
+       const live = track?.readyState === "live";
+diff -ruN original/web/src/voice/commands.ts revised/web/src/voice/commands.ts
+--- original/web/src/voice/commands.ts	2026-11-28 16:01:02.234216601 +0000
++++ revised/web/src/voice/commands.ts	2026-11-28 16:04:57.547062032 +0000
+@@ -6,6 +6,7 @@
+ }
+ 
+ interface PendingCommand {
++  completedOnly: boolean;
+   isCurrent(): boolean;
+   finish(error?: unknown): void;
+ }
+@@ -21,7 +22,7 @@
+     if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type, payload }));
+   }
+ 
+-  function sendAndWait<K extends ClientCommandType>(type: K, payload: ClientCommandPayloads[K], timeoutMs = 8_000): Promise<void> {
++  function sendAndWait<K extends ClientCommandType>(type: K, payload: ClientCommandPayloads[K], timeoutMs = 8_000, signal?: AbortSignal, completedOnly = false): Promise<void> {
+     const socket = options.socket();
+     if (!socket || socket.readyState !== WebSocket.OPEN) return Promise.reject(new Error("语音连接尚未就绪"));
+     const generation = options.generation();
+@@ -32,15 +33,23 @@
+         if (settled) return;
+         settled = true;
+         clearTimeout(timer);
++        signal?.removeEventListener("abort", onAbort);
+         pending.delete(requestId);
+         if (error !== undefined) reject(error);
+         else resolve();
+       };
+-      const timer = setTimeout(() => finish(new Error("操作超时，请稍后重试")), timeoutMs);
++      const onAbort = () => finish(signal?.reason ?? new DOMException("Aborted", "AbortError"));
++      const timer = setTimeout(() => {
++        const error = new Error("操作超时，请稍后重试");
++        finish(completedOnly ? Object.assign(error, {code: "timeout"}) : error);
++      }, timeoutMs);
+       pending.set(requestId, {
++        completedOnly,
+         isCurrent: () => options.socket() === socket && options.generation() === generation,
+         finish,
+       });
++      signal?.addEventListener("abort", onAbort, { once: true });
++      if (signal?.aborted) { onAbort(); return; }
+       try { socket.send(JSON.stringify({ type, payload, requestId })); }
+       catch (error) { finish(error instanceof Error ? error : new Error(String(error))); }
+     });
+@@ -48,9 +57,9 @@
+ 
+   return {
+     send, sendAndWait,
+-    settle(requestId: string, error?: Error): void {
++    settle(requestId: string, error?: Error, completed = false): void {
+       const command = pending.get(requestId);
+-      if (command) command.finish(command.isCurrent() ? error : new Error("语音连接已关闭"));
++      if (command && (error || completed || !command.completedOnly)) command.finish(command.isCurrent() ? error : new Error("语音连接已关闭"));
+     },
+     clear(error: Error): void {
+       for (const command of pending.values()) command.finish(error);
+diff -ruN original/web/src/voice/remote-playback.ts revised/web/src/voice/remote-playback.ts
+--- original/web/src/voice/remote-playback.ts	2026-11-28 16:01:02.232929923 +0000
++++ revised/web/src/voice/remote-playback.ts	2026-11-28 16:04:57.547037675 +0000
+@@ -5,6 +5,7 @@
+   getVolume(clientId: number): number;
+   onDecodeError(): void;
+   onDrop(): void;
++  onNodeChanged?(): void;
+ }
+ 
+ interface SpeakerPlayback {
+@@ -29,6 +30,7 @@
+     if (!stream) return;
+     // Invalidate callbacks before closing their resources.
+     speakers.delete(clientId);
++    options.onNodeChanged?.();
+     try { stream.decoder?.close(); } catch { /* decoder may already be closed */ }
+     for (const source of stream.sources) {
+       try { source.stop(); } catch { /* not started or already ended */ }
+@@ -93,6 +95,7 @@
+       },
+     });
+     stream.decoder.configure({ codec: "opus", sampleRate: 48000, numberOfChannels: codec === 4 ? 1 : 2 });
++    options.onNodeChanged?.();
+     return stream;
+   }
+ 
+@@ -120,6 +123,17 @@
+     play,
+     clear,
+     clearAll() { for (const id of speakers.keys()) clear(id); },
++    applyRuntimeVolume(clientId: number) {
++      const stream = speakers.get(clientId);
++      if (!stream) return;
++      const desired = options.getVolume(clientId);
++      stream.gain.gain.value = desired;
++      if (stream.gain.gain.value !== Math.fround(desired)) throw new Error("Playback gain did not commit");
++    },
++    gainMatches(clientId: number) {
++      const stream = speakers.get(clientId);
++      return !!stream && stream.gain.gain.value === Math.fround(options.getVolume(clientId));
++    },
+     updateVolume(clientId: number) {
+       const stream = speakers.get(clientId);
+       if (stream) stream.gain.gain.value = options.getVolume(clientId);
+diff -ruN original/web/src/voice/runtime-receive-mix.ts revised/web/src/voice/runtime-receive-mix.ts
+--- original/web/src/voice/runtime-receive-mix.ts	1970-01-01 00:00:00.000000000 +0000
++++ revised/web/src/voice/runtime-receive-mix.ts	2026-11-28 16:04:57.547008075 +0000
+@@ -0,0 +1,161 @@
++// Per-listener gain belongs to this connection and to one appearance of a remote
++// member. SDK identities and the standalone page's persisted volume map stay private.
++type Transport = "unknown" | "wss" | "webrtc";
++type Change = { gain: number } | { muted: boolean };
++type Status = "staged" | "submitted" | "applied";
++interface Member {
++  id: number;
++  memberId: string;
++  gain: number;
++  locallyMuted: boolean;
++  touched: boolean;
++  submittedPeer: object | null;
++  pending?: AbortController;
++}
++interface Options {
++  selfId(): number;
++  current(): boolean;
++  route(requested: Transport): Transport;
++  peer(): object | null;
++  updateWss(id: number): void;
++  wssApplied(id: number): boolean;
++  submit(id: number, gain: number, signal: AbortSignal): Promise<void>;
++  changed(): void;
++}
++type MixCode = "invalid_state" | "invalid_command" | "operation_failed" | "cancelled" | "retired" | "busy" | "timeout";
++function failure(code: MixCode) {
++  return Object.assign(new Error(code), { code });
++}
++export function createRuntimeReceiveMix(options: Options) {
++  const members = new Map<number, Member>();
++  const handles = new Map<string, Member>();
++  let sequence = 0;
++  let route: Transport = "unknown";
++  let peer: object | null = null;
++  function enroll(id: number) {
++    if (members.has(id)) return;
++    const member: Member = {id, memberId: "m" + (++sequence), gain: 1, locallyMuted: false,
++      touched: false, submittedPeer: null};
++    members.set(id, member);
++    handles.set(member.memberId, member);
++  }
++  function invalidate(member: Member, code: "retired" | "cancelled") {
++    member.submittedPeer = null;
++    const operation = member.pending;
++    member.pending = undefined;
++    operation?.abort(failure(code));
++  }
++  function remove(id: number) {
++    const member = members.get(id);
++    if (!member) return;
++    invalidate(member, "retired");
++    members.delete(id);
++    handles.delete(member.memberId);
++    options.changed();
++  }
++  function clear() {
++    for (const member of members.values()) invalidate(member, "cancelled");
++    members.clear();
++    handles.clear();
++    route = "unknown";
++    peer = null;
++    options.changed();
++  }
++  function effective(id: number) {
++    const member = members.get(id);
++    return member && (member.locallyMuted ? 0 : member.gain);
++  }
++  function configuredGain(id: number) {
++    return members.get(id)?.touched ? effective(id) : undefined;
++  }
++  async function submit(member: Member, gain: number, muted: boolean, signal?: AbortSignal) {
++    const target = peer;
++    if (!target) throw failure("invalid_state");
++    const operation = new AbortController();
++    member.pending = operation;
++    const abort = () => operation.abort(failure("cancelled"));
++    signal?.addEventListener("abort", abort, {once: true});
++    try {
++      if (signal?.aborted) abort();
++      if (operation.signal.aborted) throw operation.signal.reason;
++      await options.submit(member.id, muted ? 0 : gain, operation.signal);
++      if (operation.signal.aborted) throw operation.signal.reason;
++      if (!options.current() || member.pending !== operation || members.get(member.id) !== member
++        || options.peer() !== target || options.route(route) !== "webrtc") throw failure("retired");
++      member.gain = gain;
++      member.locallyMuted = muted;
++      member.submittedPeer = target;
++      member.touched = true;
++    } catch (error) {
++      if (member.pending === operation) member.submittedPeer = null;
++      if (operation.signal.aborted) throw operation.signal.reason;
++      if (error instanceof Error && "code" in error && (error.code === "timeout" || error.code === "retired")) throw error;
++      throw failure("operation_failed");
++    } finally {
++      signal?.removeEventListener("abort", abort);
++      if (member.pending === operation) {
++        member.pending = undefined;
++        options.changed();
++      }
++    }
++  }
++  function setTransport(requested: Transport, except?: Member) {
++    const next = options.route(requested);
++    const nextPeer = next === "webrtc" ? options.peer() : null;
++    if (next === route && peer === nextPeer) return;
++    route = next;
++    peer = nextPeer;
++    for (const member of members.values()) {
++      invalidate(member, "retired");
++      if (member === except || !member.touched) continue;
++      if (nextPeer) void submit(member, member.gain, member.locallyMuted).catch(() => {});
++      else if (route === "wss") options.updateWss(member.id);
++    }
++    options.changed();
++  }
++  function snapshot(id: number, requested: Transport) {
++    const member = members.get(id);
++    if (!member) throw failure("invalid_state");
++    const path = options.route(requested);
++    let status: Status = "staged";
++    if (path === "wss" && options.wssApplied(id)) status = "applied";
++    else if (path === "webrtc" && member.submittedPeer && member.submittedPeer === options.peer()) status = "submitted";
++    return {memberId: member.memberId, gain: member.gain, locallyMuted: member.locallyMuted,
++      appliedGain: status === "applied" ? (member.locallyMuted ? 0 : member.gain) : null, status};
++  }
++  async function change(handle: string, change: Change, signal: AbortSignal, requested: Transport) {
++    const member = handles.get(handle);
++    if (signal.aborted) throw failure("cancelled");
++    if (!member || member.id === options.selfId() || !options.current()) throw failure("invalid_state");
++    const gain = "gain" in change ? change.gain : member.gain;
++    const muted = "muted" in change ? change.muted : member.locallyMuted;
++    if (!Number.isFinite(gain) || gain < 0 || gain > 4 || typeof muted !== "boolean") throw failure("invalid_command");
++    setTransport(requested, member);
++    if (member.pending) throw failure("busy");
++    if (peer && (member.submittedPeer !== peer || effective(member.id) !== (muted ? 0 : gain))) {
++      await submit(member, gain, muted, signal);
++      return;
++    }
++    const previousGain = member.gain, previousMute = member.locallyMuted, wasTouched = member.touched;
++    member.gain = gain;
++    member.locallyMuted = muted;
++    member.touched = true;
++    if (route === "wss") {
++      try { options.updateWss(member.id); }
++      catch {
++        member.gain = previousGain;
++        member.locallyMuted = previousMute;
++        member.touched = wasTouched;
++        options.updateWss(member.id);
++        throw failure("operation_failed");
++      }
++    }
++    options.changed();
++  }
++  function publicId(id: number): string {
++    const member = members.get(id);
++    if (!member) throw failure("invalid_state");
++    return member.memberId;
++  }
++  return {enroll, remove, clear, publicId, snapshot, effective, configuredGain, change, setTransport};
++}

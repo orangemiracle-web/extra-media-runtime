@@ -1,0 +1,406 @@
+diff --git a/src/index.ts b/src/index.ts
+index dcef41a..ad9e1df 100644
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -131,6 +131,10 @@ async function runRelayMode(): Promise<void> {
+   const allowPrivate = parseBoolean(process.env.WEBSPEAK_RELAY_ALLOW_PRIVATE || process.env.WEBSPEAK_ACCELERATION_RELAY_ALLOW_PRIVATE);
+   const voiceHost = process.env.WEBSPEAK_VOICE_GATEWAY_HOST?.trim() || "127.0.0.1";
+   const voicePort = parsePort(process.env.WEBSPEAK_VOICE_GATEWAY_PORT, 3041);
++  const autoReconnect = process.env.WEBSPEAK_RELAY_AUTO_RECONNECT?.trim().toLowerCase();
++  if (autoReconnect !== undefined && !["true", "false", "1", "0"].includes(autoReconnect)) {
++    throw new Error("Invalid WEBSPEAK_RELAY_AUTO_RECONNECT");
++  }
+   const webRtcUdpStart = parsePort(process.env.WEBSPEAK_RELAY_WEBRTC_UDP_START, 40000);
+   const webRtcUdpEnd = parsePort(process.env.WEBSPEAK_RELAY_WEBRTC_UDP_END, 40099);
+   if (webRtcUdpStart > webRtcUdpEnd) throw new Error("Invalid relay WebRTC UDP port range");
+@@ -150,6 +154,7 @@ async function runRelayMode(): Promise<void> {
+     port: voicePort,
+     sharedToken: token,
+     logger,
++    autoReconnect: autoReconnect === undefined || parseBoolean(autoReconnect),
+     webRtc: {
+       enabled: process.env.WEBSPEAK_RELAY_WEBRTC_ENABLED === undefined
+         ? true
+diff --git a/src/server/voice-gateway.ts b/src/server/voice-gateway.ts
+index e327c00..fbc1285 100644
+--- a/src/server/voice-gateway.ts
++++ b/src/server/voice-gateway.ts
+@@ -14,6 +14,7 @@ export interface VoiceGatewayServerOptions {
+   sharedToken: string;
+   logger: Logger;
+   webRtc: WebRtcAudioOptions;
++  autoReconnect?: boolean;
+   screenShareIceServers?: ScreenShareIceServer[];
+   trustedProxies?: readonly string[];
+ }
+@@ -33,6 +34,7 @@ export function createVoiceGatewayServer(options: VoiceGatewayServerOptions): Vo
+     joinTickets: tickets,
+     ...(options.workspaceInvites ? { createWorkspaceInvite: (credentials, minutes) => options.workspaceInvites!.create(credentials, minutes) } : {}),
+     webRtc: options.webRtc,
++    autoReconnect: options.autoReconnect,
+     screenShareIceServers: options.screenShareIceServers,
+     trustedProxies: options.trustedProxies,
+   };
+diff --git a/src/server/voice-bridge.ts b/src/server/voice-bridge.ts
+index 43d1d18..a773c69 100644
+--- a/src/server/voice-bridge.ts
++++ b/src/server/voice-bridge.ts
+@@ -53,6 +53,7 @@ export interface VoiceBridgeOptions {
+   createWorkspaceInvite?: (credentials: import("./workspace-invites.js").WorkspaceInviteCredentials, minutes: number) => { token: string; expiresAt: number };
+   pluginRuntimeEnabled?: boolean;
+   joinTickets: JoinTicketStore;
++  autoReconnect?: boolean;
+   webRtc?: WebRtcAudioOptions | (() => WebRtcAudioOptions);
+   screenShareIceServers?: ScreenShareIceServer[] | (() => ScreenShareIceServer[]);
+   acceleration?: ConfiguredAccelerationRelay[] | (() => ConfiguredAccelerationRelay[]);
+@@ -159,6 +160,7 @@ export class VoiceBridge {
+     // the frame limit above the encoded avatar ceiling with room for JSON.
+     this.wss = new WebSocketServer({ server, path: "/ws/voice", maxPayload: 512 * 1024 });
+     this.startHeartbeat();
++    const autoReconnect = this.options.autoReconnect !== false;
+ 
+     this.wss.on("connection", (ws: WebSocket, req: IncomingMessage) => {
+       const url = new URL(req.url ?? "/", `https://${req.headers.host ?? "localhost"}`);
+@@ -191,7 +193,9 @@ export class VoiceBridge {
+       }
+       const entryId = `w-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+       let entry: WebClientEntry | null = null;
++      const connectAbort = autoReconnect ? undefined : new AbortController();
+       const session = this.sessionManager.admit(entryId, async (reason) => {
++        connectAbort?.abort();
+         if (entry) await this.cleanupEntry(entry, reason);
+       });
+       if (!session) {
+@@ -421,7 +425,7 @@ export class VoiceBridge {
+ 
+       const scheduleReconnect = (normalized: ReturnType<typeof normalizeTeamSpeakError> | null) => {
+         if (session.state === "disconnecting" || session.state === "idle" || session.state === "failed") return;
+-        if (!isRecoverable(normalized)) {
++        if (!autoReconnect || !isRecoverable(normalized)) {
+           failReconnect(normalized ?? normalizeTeamSpeakError(new Error("TeamSpeak connection failed")));
+           return;
+         }
+@@ -454,7 +458,8 @@ export class VoiceBridge {
+ 
+       const connectTeamSpeak = async (isReconnect: boolean): Promise<void> => {
+         try {
+-          await tsClient.connect();
++          await tsClient.connect(connectAbort?.signal);
++          connectAbort?.signal.throwIfAborted();
+           if (connection.channelId && !isReconnect) {
+             if (tsClient.getChannelId().toString() !== connection.channelId) await tsClient.switchChannel(BigInt(connection.channelId), connection.channelPassword || undefined);
+             if (tsClient.getChannelId().toString() !== connection.channelId) throw new Error("Invited channel could not be joined");
+@@ -469,6 +474,7 @@ export class VoiceBridge {
+             this.logger.debug({ entryId, err: error instanceof Error ? error.message : String(error) }, "Could not discover existing TeamSpeak screen streams");
+           });
+         } catch (error: unknown) {
++          if (connectAbort?.signal.aborted) return;
+           const normalized = normalizeTeamSpeakError(error);
+           const failureCode = clientConnectionFailureCode(normalized, serverPassword);
+           entry!.connectionFailureCode = failureCode;
+@@ -562,7 +568,7 @@ export class VoiceBridge {
+           if (session.state !== "connected") return;
+           this.screenShares.removePeer(entryId);
+           resetDirectoryForReconnect();
+-          sendJson({ type: "disconnected", recoverable: isRecoverable(normalized) });
++          sendJson({ type: "disconnected", recoverable: autoReconnect && isRecoverable(normalized) });
+           scheduleReconnect(normalized);
+         },
+       });
+diff --git a/src/server/ts-client.ts b/src/server/ts-client.ts
+index 8eda32d..96d55d5 100644
+--- a/src/server/ts-client.ts
++++ b/src/server/ts-client.ts
+@@ -152,7 +152,8 @@ export class TSClient extends EventEmitter {
+     try { void staleAdapter?.disconnect().catch(() => undefined); } catch { /* already gone */ }
+   }
+ 
+-  async connect(): Promise<void> {
++  async connect(signal?: AbortSignal): Promise<void> {
++    signal?.throwIfAborted();
+     this.connectionGeneration++;
+     this.inputState = { muted: false, accompaniment: false };
+     this.syncedInputMuted = null;
+@@ -169,12 +170,17 @@ export class TSClient extends EventEmitter {
+     if (!this.adapter || !this.client) {
+       let transportTarget = this.options.target;
+       if (this.options.acceleration && !this.accelerationClient) {
+-        this.accelerationClient = await createAccelerationRelayClient({
++        const accelerationClient = await createAccelerationRelayClient({
+           ...this.options.acceleration,
+           host: this.options.target.host,
+           port: this.options.target.port,
+         });
+-        transportTarget = { host: this.accelerationClient.localHost, port: this.accelerationClient.localPort };
++        if (signal?.aborted) {
++          accelerationClient.close();
++          signal.throwIfAborted();
++        }
++        this.accelerationClient = accelerationClient;
++        transportTarget = { host: accelerationClient.localHost, port: accelerationClient.localPort };
+       }
+       this.adapter = new TeamSpeakAdapter({
+         target: transportTarget,
+@@ -190,7 +196,8 @@ export class TSClient extends EventEmitter {
+     const adapter = this.adapter;
+     const client = this.client;
+ 
+-    await adapter.connect();
++    await adapter.connect(signal);
++    signal?.throwIfAborted();
+ 
+     this.clientId = client.clientID();
+     try {
+@@ -208,7 +215,9 @@ export class TSClient extends EventEmitter {
+     // including channel limits and member status. Reading it needs no list
+     // permissions; a failure must fail initialization instead of parking the
+     // browser in `syncing` forever.
++    signal?.throwIfAborted();
+     const [channels, clients] = await Promise.all([tsListChannels(client), tsListClients(client)]);
++    signal?.throwIfAborted();
+     this.emit("directorySnapshot", {
+       channels: this.applyChannelMetadata(channels),
+       clients,
+@@ -232,6 +241,7 @@ export class TSClient extends EventEmitter {
+         this.preferredChannelId = client.channelID();
+       }
+     }
++    signal?.throwIfAborted();
+     this.connected = true;
+ 
+     this.logger.info({ clientId: this.clientId }, "Connected to TeamSpeak");
+diff --git a/src/server/teamspeak-adapter.ts b/src/server/teamspeak-adapter.ts
+index 88e3d00..32ca479 100644
+--- a/src/server/teamspeak-adapter.ts
++++ b/src/server/teamspeak-adapter.ts
+@@ -102,11 +102,12 @@ export class TeamSpeakAdapter {
+ 
+   private readonly target: TeamSpeakTarget;
+ 
+-  async connect(): Promise<void> {
++  async connect(signal?: AbortSignal): Promise<void> {
+     const cachedProtocol = this.protocolCache.get(this.target);
+     this.logger.info({ target: formatTeamSpeakTarget(this.target), cachedProtocol }, "Connecting through TeamSpeak adapter");
+     try {
+-      await this.client.connect({ signal: AbortSignal.timeout(TEAM_SPEAK_CONNECT_TIMEOUT_MS) });
++      const timeout = AbortSignal.timeout(TEAM_SPEAK_CONNECT_TIMEOUT_MS);
++      await this.client.connect({ signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
+     } catch (error: unknown) {
+       await this.client.disconnect().catch(() => undefined);
+       throw normalizeTeamSpeakError(error);
+diff --git a/src/server/teamspeak-sdk.ts b/src/server/teamspeak-sdk.ts
+index 7f36020..ff62d5f 100644
+--- a/src/server/teamspeak-sdk.ts
++++ b/src/server/teamspeak-sdk.ts
+@@ -130,6 +130,7 @@ export class TeamSpeakSdkClient extends EventEmitter implements CommandExecutor
+     this.directoryRevision = -1;
+     const target = parseTeamSpeakTarget(this.address);
+     const localAlias = await resolveLocalTeamSpeakAlias(target.host, { signal: options.signal });
++    options.signal?.throwIfAborted();
+     const address = localAlias ? formatTeamSpeakTarget({ host: localAlias, port: target.port }) : this.address;
+     const client = new Client(this.identity, address, this.nickname, {
+       ...this.options,
+diff --git a/src/server/voice-bridge.integration.test.ts b/src/server/voice-bridge.integration.test.ts
+index 4d5f8b1..14f4b0e 100644
+--- a/src/server/voice-bridge.integration.test.ts
++++ b/src/server/voice-bridge.integration.test.ts
+@@ -2,14 +2,17 @@ import assert from "node:assert/strict";
+ import test, { type TestContext } from "node:test";
+ import { EventEmitter, once } from "node:events";
+ import { createServer } from "node:http";
+-import { setImmediate as nextTurn } from "node:timers/promises";
++import dns from "node:dns/promises";
++import { syncBuiltinESMExports } from "node:module";
++import { setImmediate as nextTurn, setTimeout as wait } from "node:timers/promises";
++import { Client, generateIdentitySync } from "@honeybbq/teamspeak/client";
+ import { WebSocket, type WebSocketServer } from "ws";
+ import pino from "pino";
+ import { VoiceBridge } from "./voice-bridge.js";
+ import { JoinTicketStore } from "./join-ticket.js";
+ import { OpusEncoder } from "./opus-codec.js";
+ import { normalizeTeamSpeakKickedReason } from "../errors.js";
+-import type { TSClient, TSClientAvatar, TSDirectorySnapshot } from "./ts-client.js";
++import { TSClient, type TSClientAvatar, type TSDirectorySnapshot } from "./ts-client.js";
+ import type { AudioFlowStats } from "./audio-stats.js";
+ import type { WebRtcAudioSession } from "./webrtc-audio.js";
+ 
+@@ -48,6 +51,7 @@ class TeamSpeakStub extends EventEmitter {
+ async function fixture(t: TestContext, overrides: {
+   createTeamSpeakClient?: (options: import("./ts-client.js").TSClientOptions) => TSClient;
+   createEncoder?: () => Pick<OpusEncoder, "encode" | "dispose">;
++  autoReconnect?: boolean;
+   configureSdk?: (sdk: TeamSpeakStub) => void;
+   waitForFirstMessage?: boolean;
+   createWorkspaceInvite?: import("./voice-bridge.js").VoiceBridgeOptions["createWorkspaceInvite"];
+@@ -56,7 +60,7 @@ async function fixture(t: TestContext, overrides: {
+   const sdk = new TeamSpeakStub();
+   overrides.configureSdk?.(sdk);
+   const tickets = new JoinTicketStore();
+-  const bridge = new VoiceBridge({ joinTickets: tickets, createWorkspaceInvite: overrides.createWorkspaceInvite }, pino({ enabled: false }), undefined, {
++  const bridge = new VoiceBridge({ joinTickets: tickets, autoReconnect: overrides.autoReconnect, createWorkspaceInvite: overrides.createWorkspaceInvite }, pino({ enabled: false }), undefined, {
+     createTeamSpeakClient: overrides.createTeamSpeakClient ?? (() => sdk as unknown as TSClient),
+     ...(overrides.createEncoder ? { createEncoder: overrides.createEncoder } : {}),
+   });
+@@ -67,13 +71,18 @@ async function fixture(t: TestContext, overrides: {
+   await once(server, "listening");
+   const address = server.address();
+   assert.ok(address && typeof address !== "string");
+-  const ticket = tickets.create({ target: { host: "voice.example.invalid", port: 9987 }, nickname: "Test", serverPassword: "", ...overrides.connection });
+-  const socket = new WebSocket(`ws://127.0.0.1:${address.port}/ws/voice?ticket=${ticket}`);
+-  const messages: Array<{ data: Buffer; binary: boolean }> = [];
+-  socket.on("message", (data, binary) => messages.push({ data: data as Buffer, binary }));
++  const { port } = address;
++  function openSocket() {
++    const ticket = tickets.create({ target: { host: "voice.example.invalid", port: 9987 }, nickname: "Test", serverPassword: "", ...overrides.connection });
++    const socket = new WebSocket(`ws://127.0.0.1:${port}/ws/voice?ticket=${ticket}`);
++    const messages: Array<{ data: Buffer; binary: boolean }> = [];
++    socket.on("message", (data, binary) => messages.push({ data: data as Buffer, binary }));
++    t.after(() => socket.terminate());
++    return { socket, messages };
++  }
++  const { socket, messages } = openSocket();
+   const first = once(socket, "message");
+   t.after(async () => {
+-    socket.terminate();
+     // Clean fixtures even when a regression removes the WebSocketServer's own
+     // close listener. The membership assertion below tests that behavior first.
+     for (const peer of wss.clients) peer.terminate();
+@@ -88,7 +97,7 @@ async function fixture(t: TestContext, overrides: {
+     channelTree: import("../shared/voice-models.js").ChannelInfo[];
+     members: Map<number, { id: number; uid: string }>; eventLog: unknown[];
+   }> }).entries;
+-  return { bridge, sdk, socket, messages, entries, wss };
++  return { bridge, sdk, socket, messages, entries, wss, openSocket };
+ }
+ 
+ function messageTypes(messages: Array<{ data: Buffer; binary: boolean }>): string[] {
+@@ -107,6 +116,14 @@ function waitForMessage<T extends Record<string, unknown>>(socket: WebSocket, ty
+   });
+ }
+ 
++async function waitForSocketClose(socket: WebSocket): Promise<void> {
++  if (socket.readyState !== WebSocket.CLOSED) await once(socket, "close");
++}
++
++async function waitForBridgeSocketClose(socket: WebSocket, wss: WebSocketServer): Promise<void> {
++  await Promise.all([waitForSocketClose(socket), ...Array.from(wss.clients, waitForSocketClose)]);
++}
++
+ // The native Opus codec is unavailable in some environments. These tests only
+ // exercise gateway wiring, so the encoder is stubbed out.
+ const stubEncoder = () => ({ encode: () => Buffer.alloc(0), dispose: () => {} });
+@@ -191,6 +208,114 @@ test("a kick before the directory sync is reported instead of leaving the sessio
+   assert.equal(f.bridge.getActiveCount(), 0);
+ });
+ 
++for (const autoReconnect of [undefined, true]) {
++  test(`bridge automatic reconnect ${autoReconnect === undefined ? "defaults to enabled" : "can be explicitly enabled"}`, { timeout: 5_000 }, async t => {
++    const f = await fixture(t, { autoReconnect, createEncoder: stubEncoder });
++    const disconnected = waitForMessage<{ recoverable: boolean }>(f.socket, "disconnected");
++    const reconnecting = waitForMessage<{ attempt: number }>(f.socket, "reconnecting");
++    const reconnected = waitForMessage(f.socket, "reconnected");
++    f.sdk.emit("disconnected", new Error("ECONNRESET"));
++    assert.equal((await disconnected).recoverable, true);
++    assert.equal((await reconnecting).attempt, 1);
++    await reconnected;
++    assert.equal(f.sdk.connectCalls, 2);
++  });
++}
++
++test("disabling automatic reconnect reports an initial failure and releases the identity for a fresh ticket", { timeout: 5_000 }, async t => {
++  const failed = new TeamSpeakStub();
++  failed.connect = async () => {
++    failed.connectCalls++;
++    throw new Error("ECONNREFUSED");
++  };
++  const next = new TeamSpeakStub();
++  const clients = [failed, next];
++  const f = await fixture(t, {
++    autoReconnect: false,
++    createEncoder: stubEncoder,
++    connection: { identity: generateIdentitySync(8).export(), rememberIdentity: false },
++    createTeamSpeakClient: () => clients.shift() as unknown as TSClient,
++  });
++
++  await waitForBridgeSocketClose(f.socket, f.wss);
++  const frames = f.messages.map(message => JSON.parse(message.data.toString()));
++  assert.deepEqual(frames, [{ type: "connectionFailed", code: "CONNECTION_REFUSED" }]);
++  assert.equal(f.bridge.getActiveCount(), 0);
++  assert.equal(f.wss.clients.size, 0);
++  assert.equal(failed.disconnected, true);
++
++  const manual = f.openSocket();
++  const connected = await waitForMessage(manual.socket, "connected");
++  assert.equal("identity" in connected, false);
++  await wait(1_150); // The first automatic retry would run within 1,100 ms.
++  assert.equal(failed.connectCalls, 1);
++  assert.equal(next.connectCalls, 1);
++});
++
++test("disabling automatic reconnect treats an established drop as terminal and permits a manual rejoin", { timeout: 5_000 }, async t => {
++  const dropped = new TeamSpeakStub();
++  const next = new TeamSpeakStub();
++  const clients = [dropped, next];
++  const f = await fixture(t, {
++    autoReconnect: false,
++    createEncoder: stubEncoder,
++    connection: { identity: generateIdentitySync(8).export(), rememberIdentity: false },
++    createTeamSpeakClient: () => clients.shift() as unknown as TSClient,
++  });
++  assert.ok(messageTypes(f.messages).includes("connected"));
++  const disconnected = waitForMessage<{ recoverable: boolean }>(f.socket, "disconnected");
++  const failure = waitForMessage<{ code: string }>(f.socket, "reconnectFailed");
++  const closed = waitForBridgeSocketClose(f.socket, f.wss);
++  dropped.emit("disconnected", new Error("ECONNRESET"));
++  assert.equal((await disconnected).recoverable, false);
++  assert.equal((await failure).code, "CONNECTION_RESET");
++  await closed;
++  assert.equal(f.bridge.getActiveCount(), 0);
++  assert.equal(f.wss.clients.size, 0);
++  assert.equal(dropped.disconnected, true);
++  assert.ok(!messageTypes(f.messages).includes("reconnecting"));
++
++  const manual = f.openSocket();
++  await waitForMessage(manual.socket, "connected");
++  await wait(1_150);
++  assert.equal(dropped.connectCalls, 1);
++  assert.equal(next.connectCalls, 1);
++});
++
++test("retiring a non-reconnecting session cancels a pending initial dial", { timeout: 5_000 }, async t => {
++  let completeLookup!: (addresses: Array<{ address: string; family: number }>) => void;
++  let reportLookup!: () => void;
++  const lookupResult = new Promise<Array<{ address: string; family: number }>>(resolve => { completeLookup = resolve; });
++  const lookupStarted = new Promise<void>(resolve => { reportLookup = resolve; });
++  const lookup = t.mock.method(dns, "lookup", () => {
++    reportLookup();
++    return lookupResult;
++  });
++  syncBuiltinESMExports();
++  t.after(() => {
++    lookup.mock.restore();
++    syncBuiltinESMExports();
++  });
++  const dial = t.mock.method(Client.prototype, "connect", async () => {});
++  const f = await fixture(t, {
++    autoReconnect: false,
++    createEncoder: stubEncoder,
++    waitForFirstMessage: false,
++    connection: { target: { host: "relay-voice-fixture", port: 9987 } },
++    createTeamSpeakClient: options => new TSClient(options, pino({ enabled: false })),
++  });
++  await lookupStarted;
++  if (f.socket.readyState === WebSocket.CONNECTING) await once(f.socket, "open");
++  const closed = waitForBridgeSocketClose(f.socket, f.wss);
++  f.socket.close();
++  await closed;
++  completeLookup([{ address: "127.0.0.1", family: 4 }]);
++  await nextTurn();
++  assert.equal(dial.mock.callCount(), 0);
++  assert.equal(f.bridge.getActiveCount(), 0);
++  assert.equal(f.wss.clients.size, 0);
++});
++
+ test("a drop during a reconnect handshake resumes recovery instead of stalling in syncing", { timeout: 15_000 }, async t => {
+   const f = await fixture(t, {
+     createEncoder: stubEncoder,

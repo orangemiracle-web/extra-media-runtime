@@ -1,0 +1,341 @@
+diff -ruN original/web/src/composables/useVoiceWebSocket.ts revised/web/src/composables/useVoiceWebSocket.ts
+--- original/web/src/composables/useVoiceWebSocket.ts	2026-11-28 09:26:29.502620746 +0000
++++ revised/web/src/composables/useVoiceWebSocket.ts	2026-11-28 09:33:33.646828125 +0000
+@@ -197,6 +197,19 @@
+   constructor() { super("媒体操作已取消"); this.name = "AbortError"; }
+ }
+ 
++type NoiseLevel = "off" | "standard" | "strong";
++interface NoiseChange { level: NoiseLevel; signal: AbortSignal }
++function actualNoiseSetting(track?: MediaStreamTrack): boolean | null {
++  if (track?.readyState !== "live") return null;
++  try {
++    const actual = track.getSettings().noiseSuppression;
++    return typeof actual === "boolean" ? actual : null;
++  } catch { return null; }
++}
++function noiseFailure(code: "invalid_state" | "busy" | "cancelled" | "operation_failed") {
++  return Object.assign(new Error(code), { code });
++}
++
+ export function useVoiceWebSocket(isolatedRuntime = false) {
+   // The embedded entry owns its own ephemeral media state, independent of the official page.
+   const directoryReceived = ref(false);
+@@ -317,7 +330,7 @@
+   const noiseSuppressionLevel = ref<"off" | "standard" | "strong">("strong");
+   const noiseSuppressionEnabled = computed(() => noiseSuppressionLevel.value !== "off");
+   let noiseSuppressionTouched = false;
+-  let committedNoiseSuppressionLevel = noiseSuppressionLevel.value;
++  const committedNoiseSuppressionLevel = ref<NoiseLevel>(noiseSuppressionLevel.value);
+   const inputVolume = ref(1);
+   const outputVolume = ref(1);
+   const outputMuted = ref(false);
+@@ -422,8 +435,8 @@
+       preferredInputDeviceId: committedInputDeviceId,
+       inputDeviceId: committedInputDeviceId,
+       microphoneMuted: microphoneMuted.value,
+-      noiseSuppressionEnabled: committedNoiseSuppressionLevel !== "off",
+-      noiseSuppressionLevel: committedNoiseSuppressionLevel,
++      noiseSuppressionEnabled: committedNoiseSuppressionLevel.value !== "off",
++      noiseSuppressionLevel: committedNoiseSuppressionLevel.value,
+       voxThreshold: voxThreshold.value,
+       inputGain: inputVolume.value,
+       outputVolume: outputVolume.value,
+@@ -450,10 +463,10 @@
+       const storedLevel = preferences.noiseSuppressionLevel;
+       if (storedLevel === "off" || storedLevel === "standard" || storedLevel === "strong") {
+         noiseSuppressionLevel.value = storedLevel;
+-        committedNoiseSuppressionLevel = storedLevel;
++        committedNoiseSuppressionLevel.value = storedLevel;
+       } else if (typeof preferences.noiseSuppressionEnabled === "boolean") {
+         noiseSuppressionLevel.value = preferences.noiseSuppressionEnabled ? "strong" : "off";
+-        committedNoiseSuppressionLevel = noiseSuppressionLevel.value;
++        committedNoiseSuppressionLevel.value = noiseSuppressionLevel.value;
+       }
+     }
+     if (typeof preferences.voxThreshold === "number") voxThreshold.value = clamp(preferences.voxThreshold, 0.001, 0.08);
+@@ -597,12 +610,13 @@
+     return null;
+   }
+ 
+-  function microphoneConstraints(): MediaTrackConstraints {
++  function microphoneConstraints(level = noiseSuppressionLevel.value, changingLevel = false): MediaTrackConstraints {
+     const constraints: MediaTrackConstraints = {
+       sampleRate: { ideal: 48000 },
+       channelCount: { ideal: 1 },
+       echoCancellation: true,
+-      noiseSuppression: noiseSuppressionLevel.value !== "off",
++      // With an open device, a bare false may reuse the prior enabled setting.
++      noiseSuppression: changingLevel && level === "off" ? { exact: false } : level !== "off",
+       // Keep the microphone's natural dynamics. Browser AGC can make speech
+       // pump in volume, especially while background noise changes.
+       autoGainControl: false,
+@@ -706,8 +720,8 @@
+     if (offset > 0) accumBuf.set(accumBuf.subarray(offset, offset + accumLen), 0);
+   }
+ 
+-  function startMicrophone(): Promise<void> {
+-    const task = acquireMicrophone();
++  function startMicrophone(change?: NoiseChange): Promise<void> {
++    const task = acquireMicrophone(change);
+     if (isolatedRuntime) {
+       pendingCaptures.add(task);
+       const finish = () => { pendingCaptures.delete(task); };
+@@ -716,21 +730,28 @@
+     return task;
+   }
+ 
+-  async function acquireMicrophone(): Promise<void> {
++  async function acquireMicrophone(change?: NoiseChange): Promise<void> {
+     const generation = ++microphoneGeneration;
+     pendingMicrophoneCapture?.abort();
+     const controller = new AbortController();
+     pendingMicrophoneCapture = controller;
+     const ctx = getAudioCtx();
++    const abort = () => controller.abort();
++    change?.signal.addEventListener("abort", abort, { once: true });
++    const level = change?.level ?? noiseSuppressionLevel.value;
++    const transportGeneration = webrtc.generation;
++    const peer = webrtc.peer;
+     const assertCurrent = (): void => {
+       if (generation !== microphoneGeneration || audioCtx !== ctx || controller.signal.aborted) throw new CancelledMediaOperation();
++      if (change && (webrtc.preparingInput || webrtc.generation !== transportGeneration || webrtc.peer !== peer
++          || (peer && (peer.connectionState !== "connected" || !webrtc.active || !webrtc.input)))) throw noiseFailure("busy");
+     };
+     let nextStream: MediaStream | null = null;
+     let nextCapture: MicrophoneCapture | null = null;
+     let factoryOwnsStream = false;
+     try {
+       nextStream = await requestMediaBeforeAudioResume(
+-        () => navigator.mediaDevices.getUserMedia({ audio: microphoneConstraints() }),
++        () => navigator.mediaDevices.getUserMedia({ audio: microphoneConstraints(level, Boolean(change)) }),
+         () => ctx.state === "suspended" ? ctx.resume() : Promise.resolve(),
+       );
+       assertCurrent();
+@@ -738,12 +759,21 @@
+       factoryOwnsStream = true;
+       nextCapture = await microphoneCaptureFactory.prepare({
+         context: ctx, stream: nextStream, signal: controller.signal, assertCurrent,
+-        rnnoiseEnabled: noiseSuppressionLevel.value === "strong", volume: inputVolume.value, onSamples: handleCaptureChunk,
++        rnnoiseEnabled: level === "strong", volume: inputVolume.value, onSamples: handleCaptureChunk,
+       });
+       assertCurrent();
+       // Commit only a complete graph. Permission and node failures leave the
+       // previous stream, PCM route and WebRTC peer untouched.
+-      stopMicrophone(false);
++      // Prepare before switching the source. The RTC sender and its mix remain live.
++      const previous = microphoneCapture;
++      if (change?.level === "off" && actualNoiseSetting(nextStream.getAudioTracks()[0]) === true) {
++        throw noiseFailure("operation_failed");
++      }
++      nextCapture.setVolume(inputVolume.value);
++      if (change && webrtc.active) {
++        nextCapture.stopCapture(); // RTC reads the processed stream, not the PCM tap.
++        webrtc.replaceMicrophone({ context: ctx, stream: nextStream, processedStream: nextCapture.processedStream });
++      } else if (!change) stopMicrophone(false);
+       micStream = nextStream;
+       microphoneCapture = nextCapture;
+       const microphoneTrack = nextStream.getAudioTracks()[0];
+@@ -755,23 +785,25 @@
+         microphoneTrack.addEventListener("ended", () => recordTrack("ended"));
+       }
+       Object.assign(microphoneProcessing, nextCapture.processing);
+-      nextCapture.setVolume(inputVolume.value);
+       nextCapture.activate();
++      if (change) previous?.dispose();
+       // The fallback for a later failed change is this actual live graph, even
+       // if device enumeration or WebRTC negotiation is still in progress.
+       committedInputDeviceId = selectedInputDeviceId.value;
+-      committedNoiseSuppressionLevel = noiseSuppressionLevel.value;
++      committedNoiseSuppressionLevel.value = level;
++      noiseSuppressionLevel.value = level;
+       clearMicrophoneError();
+     } catch (error) {
+       nextCapture?.dispose();
+       if (!factoryOwnsStream) nextStream?.getTracks().forEach(track => track.stop());
+       if (generation !== microphoneGeneration) throw new CancelledMediaOperation();
+-      if (!(error instanceof CancelledMediaOperation)) {
++      if (!change && !(error instanceof CancelledMediaOperation)) {
+         if (error instanceof DOMException && ["NotAllowedError", "SecurityError"].includes(error.name)) audioPermission.value = "denied";
+         setMicrophoneError(error);
+       }
+       throw error;
+     } finally {
++      change?.signal.removeEventListener("abort", abort);
+       if (pendingMicrophoneCapture === controller) pendingMicrophoneCapture = null;
+     }
+     syncAudioContextNotice();
+@@ -890,13 +922,13 @@
+       await refreshAudioDevices();
+       if (!isCurrent()) return;
+       committedInputDeviceId = selectedInputDeviceId.value;
+-      committedNoiseSuppressionLevel = noiseSuppressionLevel.value;
++      committedNoiseSuppressionLevel.value = noiseSuppressionLevel.value;
+       if (!isolatedRuntime) localStorage.setItem("webspeak:input-device", committedInputDeviceId);
+       await saveAudioPreferences();
+     } catch (error) {
+       if (!isCurrent() || error instanceof CancelledMediaOperation) return;
+       selectedInputDeviceId.value = committedInputDeviceId;
+-      noiseSuppressionLevel.value = committedNoiseSuppressionLevel;
++      noiseSuppressionLevel.value = committedNoiseSuppressionLevel.value;
+       if (!isolatedRuntime) localStorage.setItem("webspeak:input-device", committedInputDeviceId);
+       throw error;
+     }
+@@ -1108,7 +1140,7 @@
+     deviceListGeneration++;
+     selectedInputDeviceId.value = committedInputDeviceId;
+     selectedOutputDeviceId.value = committedOutputDeviceId;
+-    noiseSuppressionLevel.value = committedNoiseSuppressionLevel;
++    noiseSuppressionLevel.value = committedNoiseSuppressionLevel.value;
+     microphoneTest.dispose();
+     audioDiagnostics.reset();
+     commands.clear(new Error("语音连接已关闭"));
+@@ -1535,6 +1567,31 @@
+ 
+   return {
+     directoryReceived, socketAudioObserved,
++    runtimeNoiseSuppression() {
++      const track = micStream?.getAudioTracks()[0];
++      const live = track?.readyState === "live";
++      return { level: committedNoiseSuppressionLevel.value, browser: actualNoiseSetting(track), rnnoise: live ? microphoneProcessing.rnnoise : null };
++    },
++    async setRuntimeNoiseSuppressionLevel(level: NoiseLevel, signal: AbortSignal) {
++      if (signal.aborted) throw noiseFailure("cancelled");
++      if (!isolatedRuntime || !state.connected || ws.value?.readyState !== WebSocket.OPEN
++          || micStream?.getAudioTracks()[0]?.readyState !== "live") throw noiseFailure("invalid_state");
++      if (pendingCaptures.size || microphoneStartPromise || webrtc.preparingInput ||
++          (webrtc.peer && (webrtc.peer.connectionState !== "connected" || !webrtc.active || !webrtc.input))) throw noiseFailure("busy");
++      if (level === committedNoiseSuppressionLevel.value && (level !== "strong" || microphoneProcessing.rnnoise)
++          && (level !== "off" || actualNoiseSetting(micStream.getAudioTracks()[0]) !== true)) return;
++      const socket = ws.value;
++      try { await startMicrophone({ level, signal }); }
++      catch (error) {
++        if (signal.aborted || ws.value !== socket || error instanceof CancelledMediaOperation) throw noiseFailure("cancelled");
++        if (error instanceof Error && "code" in error && error.code === "busy") throw error;
++        throw noiseFailure("operation_failed");
++      }
++      if (signal.aborted || ws.value !== socket) throw noiseFailure("cancelled");
++      if (committedNoiseSuppressionLevel.value !== level || micStream?.getAudioTracks()[0]?.readyState !== "live") {
++        throw noiseFailure("operation_failed");
++      }
++    },
+     runtimeMedia() {
+       const track = micStream?.getAudioTracks()[0];
+       return {
+diff -ruN original/web/src/voice/microphone-capture.ts revised/web/src/voice/microphone-capture.ts
+--- original/web/src/voice/microphone-capture.ts	2026-11-28 09:26:29.501693540 +0000
++++ revised/web/src/voice/microphone-capture.ts	2026-11-28 09:30:37.144332958 +0000
+@@ -1,7 +1,31 @@
+ import { RnnoiseWorkletNode, loadRnnoise } from "@sapphi-red/web-noise-suppressor";
+ import rnnoiseSimdWasmUrl from "@sapphi-red/web-noise-suppressor/rnnoise_simd.wasm?url";
+ import rnnoiseWasmUrl from "@sapphi-red/web-noise-suppressor/rnnoise.wasm?url";
+-import rnnoiseWorkletUrl from "@sapphi-red/web-noise-suppressor/rnnoiseWorklet.js?url";
++import rnnoiseWorkletUrl from "./runtime-rnnoise-worklet.js?url";
++
++// The pinned processor constructs its WASM state asynchronously in the audio thread.
++function waitForDenoiser(node: RnnoiseWorkletNode, signal: AbortSignal): Promise<void> {
++  return new Promise<void>((resolve, reject) => {
++    const finish = (ok: boolean) => {
++      clearTimeout(timer);
++      signal.removeEventListener("abort", failed);
++      node.removeEventListener("processorerror", failed);
++      node.port.removeEventListener("message", message);
++      if (ok) resolve(); else reject(new Error("RNNoise unavailable"));
++    };
++    const failed = () => finish(false);
++    const message = (event: MessageEvent) => {
++      if (event.data === "runtime-rnnoise-ready") finish(true);
++      if (event.data === "runtime-rnnoise-failed") failed();
++    };
++    const timer = setTimeout(failed, 2500);
++    node.addEventListener("processorerror", failed);
++    node.port.addEventListener("message", message);
++    node.port.start();
++    signal.addEventListener("abort", failed, { once: true });
++    if (signal.aborted) failed();
++  });
++}
+ 
+ export interface MicrophoneProcessingSettings {
+   echoCancellation: boolean | null;
+@@ -89,7 +113,8 @@
+       assertCurrent();
+       const track = stream.getAudioTracks().find(candidate => candidate.readyState === "live");
+       if (!track) throw new DOMException("No live microphone track", "NotFoundError");
+-      const settings = track.getSettings();
++      let settings: MediaTrackSettings = {};
++      try { settings = track.getSettings(); } catch { /* Actual constraints may be unavailable. */ }
+       source = ctx.createMediaStreamSource(stream);
+       const supportsWorklet = typeof AudioWorkletNode !== "undefined" && Boolean(ctx.audioWorklet);
+       if (options.rnnoiseEnabled && supportsWorklet) {
+@@ -101,7 +126,14 @@
+           const [wasmBinary] = await Promise.all([wasmPromise, loadModule(ctx, rnnoiseWorkletUrl)]);
+           assertCurrent();
+           denoiser = new RnnoiseWorkletNode(ctx, { maxChannels: 1, wasmBinary });
++          await waitForDenoiser(denoiser, options.signal);
+         } catch {
++          if (denoiser) {
++            wasmPromise = null; // A rejected binary must not poison a later explicit retry.
++            clean(() => denoiser!.destroy());
++            clean(() => denoiser!.disconnect());
++            denoiser = null;
++          }
+           assertCurrent(); // RNNoise is optional; cancellation is not a fallback.
+         }
+       }
+diff -ruN original/web/src/voice/webrtc-input.ts revised/web/src/voice/webrtc-input.ts
+--- original/web/src/voice/webrtc-input.ts	2026-11-28 09:26:29.501653015 +0000
++++ revised/web/src/voice/webrtc-input.ts	2026-11-28 09:28:50.050457077 +0000
+@@ -1,5 +1,6 @@
+ export interface WebRtcInput {
+   readonly stream: MediaStream;
++  replaceMicrophone(stream: MediaStream): void;
+   setAccompaniment(stream: MediaStream | null): void;
+   setVolume(value: number): void;
+   dispose(): void;
+@@ -45,6 +46,15 @@
+     microphoneGain.connect(destination);
+     return {
+       stream: destination.stream,
++      replaceMicrophone(stream) {
++        if (disposed || !microphoneGain) throw new DOMException("WebRTC input closed", "AbortError");
++        const next = context.createMediaStreamSource(stream);
++        try { next.connect(microphoneGain); }
++        catch (error) { clean(() => next.disconnect()); throw error; }
++        const previous = microphoneSource;
++        microphoneSource = next;
++        if (previous) clean(() => previous.disconnect());
++      },
+       setAccompaniment(stream) {
+         if (disposed) {
+           if (stream) throw new DOMException("WebRTC input closed", "AbortError");
+diff -ruN original/web/src/voice/webrtc-transport.ts revised/web/src/voice/webrtc-transport.ts
+--- original/web/src/voice/webrtc-transport.ts	2026-11-28 09:26:29.501675493 +0000
++++ revised/web/src/voice/webrtc-transport.ts	2026-11-28 09:30:37.143392176 +0000
+@@ -194,11 +194,26 @@
+ 
+   return {
+     start, stop, applyAnswer,
++    replaceMicrophone({ context, stream, processedStream }: Microphone) {
++      const record = current;
++      const track = stream.getAudioTracks()[0];
++      if (!record?.active || !record.input || !isCurrent(record) || track?.readyState !== "live") {
++        throw new DOMException("WebRTC input unavailable", "InvalidStateError");
++      }
++      track.enabled = !options.muted();
++      const nextMeter = createMicrophoneMeter(context, stream, rms => options.onLevel(rms, track));
++      try { record.input.replaceMicrophone(processedStream); }
++      catch (error) { nextMeter.dispose(); throw error; }
++      const previousMeter = record.meter;
++      record.meter = nextMeter;
++      if (previousMeter) clean(() => previousMeter.dispose());
++    },
+     get generation(): number { return generation; },
+     releaseInput(): void { releaseInput(); },
+     async fallback(reason: string): Promise<void> { if (current) await fail(current, reason); },
+     get peer(): RTCPeerConnection | null { return current?.peer ?? null; },
+     get input(): WebRtcInput | null { return current?.input ?? null; },
++    get preparingInput(): boolean { return current !== null && !current.active; },
+     get active(): boolean { return current?.active ?? false; },
+     get output() { return playback.output; },
+     setOutputVolume: playback.setVolume,

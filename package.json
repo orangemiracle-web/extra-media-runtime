@@ -1,0 +1,20 @@
+{
+  "name": "extra-media-runtime",
+  "version": "0.3.0-account-v3.lab.1",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "bootstrap": "bash scripts/bootstrap.sh",
+    "prepareSources": "node scripts/prepare.mjs",
+    "typecheck": "npm run prepareSources && node upstream/webspeak/web/node_modules/typescript/bin/tsc -p tsconfig.json",
+    "build": "npm run build:runtime && npm run build:gateway",
+    "test": "node --test tests/*.test.mjs",
+    "source": "bash scripts/source.sh",
+    "build:runtime": "npm run typecheck && node upstream/webspeak/web/node_modules/vite/bin/vite.js build && node scripts/artifact.mjs",
+    "build:gateway": "bash gateway/build.sh"
+  }
+}

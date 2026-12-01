@@ -1,0 +1,283 @@
+diff --git a/web/src/composables/useVoiceWebSocket.ts b/web/src/composables/useVoiceWebSocket.ts
+--- a/web/src/composables/useVoiceWebSocket.ts
++++ b/web/src/composables/useVoiceWebSocket.ts
+@@ -197,7 +197,13 @@
+   constructor() { super("媒体操作已取消"); this.name = "AbortError"; }
+ }
+ 
+-export function useVoiceWebSocket() {
++export function useVoiceWebSocket(isolatedRuntime = false) {
++  // The embedded entry owns its own ephemeral media state, independent of the official page.
++  const directoryReceived = ref(false);
++  const socketAudioObserved = ref(false);
++  let rtcAvailable = false;
++  let cleanupPromise: Promise<void> = Promise.resolve();
++  const pendingCaptures = new Set<Promise<void>>();
+   const sessionTrace = createVoiceSessionTrace();
+   const ws = shallowRef<WebSocket | null>(null);
+   const serverInfo = shallowRef<VoiceServerInfo | null>(null);
+@@ -217,6 +223,7 @@
+   const { members, channels, chatMessages, serverEvents, pokeNotifications } = sessionState;
+   let chatGeneration = 0;
+   const voiceConnection = createVoiceConnection({
++    sameOriginOnly: isolatedRuntime,
+     onSocket: socket => { ws.value = socket; sessionTrace.record("gateway.socket", { state: socket ? "connecting" : "closed" }); },
+     onSocketOpen: () => sessionTrace.record("gateway.socket", { state: "open" }),
+     onMessage: handleMessage,
+@@ -277,8 +284,8 @@
+   });
+   const inputDevices = reactive<AudioInputDevice[]>([]);
+   const outputDevices = reactive<AudioOutputDevice[]>([]);
+-  const selectedInputDeviceId = ref(typeof localStorage !== "undefined" ? localStorage.getItem("webspeak:input-device") ?? "" : "");
+-  const selectedOutputDeviceId = ref(typeof localStorage !== "undefined" ? localStorage.getItem("webspeak:output-device") ?? "" : "");
++  const selectedInputDeviceId = ref(!isolatedRuntime && typeof localStorage !== "undefined" ? localStorage.getItem("webspeak:input-device") ?? "" : "");
++  const selectedOutputDeviceId = ref(!isolatedRuntime && typeof localStorage !== "undefined" ? localStorage.getItem("webspeak:output-device") ?? "" : "");
+   let committedInputDeviceId = selectedInputDeviceId.value;
+   let committedOutputDeviceId = selectedOutputDeviceId.value;
+   let inputDeviceTouched = false;
+@@ -409,6 +416,7 @@
+   });
+ 
+   async function saveAudioPreferences(): Promise<void> {
++    if (isolatedRuntime) return;
+     await saveLocalPreferences({
+       schemaVersion: 1,
+       preferredInputDeviceId: committedInputDeviceId,
+@@ -432,7 +440,7 @@
+     syncWebRtcMemberVolumes();
+   }
+ 
+-  const audioPreferencesReady = loadLocalPreferences().then((preferences) => {
++  const audioPreferencesReady = isolatedRuntime ? Promise.resolve() : loadLocalPreferences().then((preferences) => {
+     if (!inputDeviceTouched) {
+       if (!selectedInputDeviceId.value) selectedInputDeviceId.value = preferences.preferredInputDeviceId ?? preferences.inputDeviceId ?? "";
+       committedInputDeviceId = selectedInputDeviceId.value;
+@@ -690,6 +698,7 @@
+     let offset = 0;
+     while (offset + AUDIO_FRAME_SAMPLES <= accumLen && socket.readyState === WebSocket.OPEN && socket.bufferedAmount <= MAX_AUDIO_BUFFERED_BYTES) {
+       socket.send(accumBuf.slice(offset, offset + AUDIO_FRAME_SAMPLES).buffer);
++      socketAudioObserved.value = true;
+       offset += AUDIO_FRAME_SAMPLES;
+     }
+     if (offset > 0) markSpeaking(state.tsClientId);
+@@ -697,7 +706,17 @@
+     if (offset > 0) accumBuf.set(accumBuf.subarray(offset, offset + accumLen), 0);
+   }
+ 
+-  async function startMicrophone(): Promise<void> {
++  function startMicrophone(): Promise<void> {
++    const task = acquireMicrophone();
++    if (isolatedRuntime) {
++      pendingCaptures.add(task);
++      const finish = () => { pendingCaptures.delete(task); };
++      void task.then(finish, finish);
++    }
++    return task;
++  }
++
++  async function acquireMicrophone(): Promise<void> {
+     const generation = ++microphoneGeneration;
+     pendingMicrophoneCapture?.abort();
+     const controller = new AbortController();
+@@ -746,7 +765,8 @@
+     } catch (error) {
+       nextCapture?.dispose();
+       if (!factoryOwnsStream) nextStream?.getTracks().forEach(track => track.stop());
+-      if (generation === microphoneGeneration && !(error instanceof CancelledMediaOperation)) {
++      if (generation !== microphoneGeneration) throw new CancelledMediaOperation();
++      if (!(error instanceof CancelledMediaOperation)) {
+         if (error instanceof DOMException && ["NotAllowedError", "SecurityError"].includes(error.name)) audioPermission.value = "denied";
+         setMicrophoneError(error);
+       }
+@@ -830,7 +850,13 @@
+     webrtc.releaseInput();
+     micStream = null;
+     if (closeContext) {
+-      void audioCtx?.close().catch(() => undefined);
++      if (audioCtx) {
++        const closing = audioCtx.close();
++        if (isolatedRuntime) {
++          cleanupPromise = closing;
++          void closing.catch(() => undefined);
++        } else void closing.catch(() => undefined);
++      }
+       audioCtx = null;
+     }
+   }
+@@ -865,13 +891,13 @@
+       if (!isCurrent()) return;
+       committedInputDeviceId = selectedInputDeviceId.value;
+       committedNoiseSuppressionLevel = noiseSuppressionLevel.value;
+-      localStorage.setItem("webspeak:input-device", committedInputDeviceId);
++      if (!isolatedRuntime) localStorage.setItem("webspeak:input-device", committedInputDeviceId);
+       await saveAudioPreferences();
+     } catch (error) {
+       if (!isCurrent() || error instanceof CancelledMediaOperation) return;
+       selectedInputDeviceId.value = committedInputDeviceId;
+       noiseSuppressionLevel.value = committedNoiseSuppressionLevel;
+-      localStorage.setItem("webspeak:input-device", committedInputDeviceId);
++      if (!isolatedRuntime) localStorage.setItem("webspeak:input-device", committedInputDeviceId);
+       throw error;
+     }
+   }
+@@ -902,13 +928,13 @@
+       if (audioCtx || deviceId) await setAudioSink(audioCtx ?? getAudioCtx(), deviceId);
+       if (!isCurrent()) return;
+       committedOutputDeviceId = deviceId;
+-      localStorage.setItem("webspeak:output-device", deviceId);
++      if (!isolatedRuntime) localStorage.setItem("webspeak:output-device", deviceId);
+       clearAudioNotice("OUTPUT_DEVICE_UNAVAILABLE");
+       await saveAudioPreferences();
+     } catch (error) {
+       if (!isCurrent()) return;
+       selectedOutputDeviceId.value = previousDeviceId;
+-      localStorage.setItem("webspeak:output-device", previousDeviceId);
++      if (!isolatedRuntime) localStorage.setItem("webspeak:output-device", previousDeviceId);
+       // One endpoint may have changed before the other rejected the request.
+       if (audioCtx) await setAudioSink(audioCtx, previousDeviceId).catch(() => undefined);
+       if (!isCurrent()) return;
+@@ -1054,6 +1080,9 @@
+ 
+   /** All ways a session ends release the same owned media and pending work. */
+   function releaseSessionResources(sendScreenStop = false): void {
++    directoryReceived.value = false;
++    socketAudioObserved.value = false;
++    rtcAvailable = false;
+     pluginSession.value = "";
+     chatGeneration++;
+     inputDeviceGeneration++;
+@@ -1076,7 +1105,9 @@
+ 
+   function handleMessage(raw: unknown): void {
+     const msg = parseServerMessage(raw);
+-    if (!msg || screenShare.handleMessage(msg) || sessionState.receive(msg)) return;
++    if (!msg) return;
++    if (msg.type === "channelList") directoryReceived.value = true;
++    if ((!isolatedRuntime && screenShare.handleMessage(msg)) || sessionState.receive(msg)) return;
+     switch (msg.type) {
+       case "serverInfo":
+         serverInfo.value = {
+@@ -1112,6 +1143,7 @@
+           identityMaterial.value = msg.identity;
+           if (lastConnection) lastConnection.identity = msg.identity;
+         }
++        rtcAvailable = msg.webrtcAvailable === true && typeof RTCPeerConnection !== "undefined";
+         if (wasReconnecting) {
+           const start = msg.webrtcAvailable === true && typeof RTCPeerConnection !== "undefined"
+             ? (ws.value ? startWebRtcTransport(voiceConnection.generation, ws.value) : Promise.resolve())
+@@ -1124,9 +1156,10 @@
+         } else {
+           void ensureMicrophone().catch((error: unknown) => { setMicrophoneError(error); });
+         }
+-        screenShare.refreshStreams();
++        if (!isolatedRuntime) screenShare.refreshStreams();
+         break;
+       case "channelSwitched":
++        if (msg.requestId) commands.settle(msg.requestId);
+         state.channelSwitchedChannelId = typeof msg.channelId === "string" || typeof msg.channelId === "number" ? String(msg.channelId) : "";
+         state.error = "";
+         state.errorCode = "";
+@@ -1243,6 +1276,7 @@
+       audioDiagnostics.count("framesDropped");
+       return;
+     }
++    socketAudioObserved.value = true;
+     audioDiagnostics.count("framesReceived");
+     markSpeaking(clientId);
+     remotePlayback.play(clientId, codec, data.slice(3));
+@@ -1482,6 +1516,29 @@
+   onBeforeUnmount(() => sessionTrace.dispose());
+ 
+   return {
++    directoryReceived, socketAudioObserved,
++    runtimeMedia() {
++      const track = micStream?.getAudioTracks()[0];
++      return {
++        track: track?.readyState, pending: pendingCaptures.size > 0,
++        context: audioCtx?.state, output: webrtc.output, peer: webrtc.peer,
++      };
++    },
++    runtimeCleanup() {
++      return Promise.all([cleanupPromise, ...Array.from(pendingCaptures, task => task.catch(() => undefined))]);
++    },
++    async unlockRuntimePlayback() {
++      if (!state.connected) return;
++      await Promise.all([audioCtx?.resume(), webrtc.output?.play()]);
++    },
++    async retryRuntimeMicrophone() {
++      if (!state.connected || pendingCaptures.size) return;
++      clearMicrophoneError();
++      if (rtcAvailable && ws.value && !webrtc.peer) {
++        await startWebRtcTransport(voiceConnection.generation, ws.value);
++      } else await ensureMicrophone();
++    },
++    switchRuntimeChannel: (channelId: string) => sendCommandAndWait("switchChannel", { channelId }),
+     pluginSession,
+     ...screenShare.api,
+     ws,
+diff --git a/web/src/voice/connection.ts b/web/src/voice/connection.ts
+--- a/web/src/voice/connection.ts
++++ b/web/src/voice/connection.ts
+@@ -5,6 +5,7 @@
+ }
+ 
+ interface ConnectionOptions {
++  sameOriginOnly?: boolean;
+   onSocket(socket: WebSocket | null): void;
+   onSocketOpen?(): void;
+   onMessage(message: unknown): void;
+@@ -65,7 +66,8 @@
+ 
+   function openSocket(record: Attempt, ticket: string, voiceEndpoint?: string): void {
+     let socketUrl: string;
+-    try { socketUrl = buildVoiceSocketUrl(ticket, voiceEndpoint); }
++    try { if (options.sameOriginOnly && (location.protocol !== "https:" || (voiceEndpoint && new URL(voiceEndpoint).origin !== location.origin))) throw new Error("Invalid gateway origin");
++      socketUrl = buildVoiceSocketUrl(ticket, voiceEndpoint); }
+     catch (cause) { fail(record, { code: "VOICE_GATEWAY_UNAVAILABLE", cause }); return; }
+     const socket = new WebSocket(socketUrl);
+     record.socket = socket;
+@@ -101,6 +103,7 @@
+       const response = await fetch("/api/join-ticket", {
+         method: "POST",
+         headers: { "content-type": "application/json", accept: "application/json" },
++        ...(options.sameOriginOnly ? { mode: "same-origin" as const, redirect: "error" as const, credentials: "omit" as const, cache: "no-store" as const } : {}),
+         body,
+         signal: record.controller!.signal,
+       });
+diff --git a/web/src/voice/microphone-capture.ts b/web/src/voice/microphone-capture.ts
+--- a/web/src/voice/microphone-capture.ts
++++ b/web/src/voice/microphone-capture.ts
+@@ -117,7 +117,7 @@
+       silent.gain.value = 0;
+       if (supportsWorklet) {
+         try {
+-          await loadModule(ctx, "/mic-capture-worklet.js");
++          await loadModule(ctx, import.meta.env.BASE_URL + "mic-capture-worklet.js");
+           assertCurrent();
+           worklet = new AudioWorkletNode(ctx, "webspeak-mic-capture", {
+             numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1],
+diff --git a/web/src/voice/webrtc-transport.ts b/web/src/voice/webrtc-transport.ts
+--- a/web/src/voice/webrtc-transport.ts
++++ b/web/src/voice/webrtc-transport.ts
+@@ -81,6 +81,7 @@
+     if (peer) {
+       clean(() => { peer.ontrack = null; });
+       clean(() => { peer.onconnectionstatechange = null; });
++      clean(() => peer.getReceivers().forEach(receiver => receiver.track?.stop()));
+       clean(() => peer.close());
+     }
+   }
+@@ -138,7 +139,12 @@
+       record.input = input;
+       peer.addTrack(input.stream.getAudioTracks()[0]!, input.stream);
+       peer.ontrack = event => {
+-        if (!isCurrent(record)) return;
++        if (!isCurrent(record)) {
++          const tracks = new Set(event.streams.flatMap(stream => stream.getTracks()));
++          if (event.track) tracks.add(event.track);
++          for (const track of tracks) clean(() => track.stop());
++          return;
++        }
+         try { playback.attach(event.streams[0] ?? new MediaStream([event.track])); }
+         catch { void fail(record, "WEBRTC_PLAYBACK_FAILED"); }
+       };

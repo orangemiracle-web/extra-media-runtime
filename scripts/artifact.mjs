@@ -1,0 +1,35 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+const root=fileURLToPath(new URL('../',import.meta.url));
+process.chdir(root);
+const dist='dist';
+const json=p=>JSON.parse(fs.readFileSync(p,'utf8'));
+fs.copyFileSync('.build/webspeak/web/public/mic-capture-worklet.js',path.join(dist,'mic-capture-worklet.js'));
+fs.copyFileSync('config.example.json',path.join(dist,'config.example.json'));
+fs.copyFileSync('LICENSE',path.join(dist,'LICENSE'));
+fs.cpSync('third_party/licenses',path.join(dist,'licenses'),{recursive:true});
+fs.copyFileSync('third_party/README.md',path.join(dist,'third-party.txt'));
+execFileSync('bash',['scripts/source.sh'],{stdio:'inherit'});
+const manifestPath = path.join(dist, '.vite/manifest.json');
+const manifest = json(manifestPath);
+for (const name of ['rnnoise.wasm','rnnoise_simd.wasm']) {
+  const suffix = 'node_modules/@sapphi-red/web-noise-suppressor/dist/' + name;
+  const matches = Object.keys(manifest).filter(key => key.endsWith('/' + suffix) || key === suffix);
+  if (matches.length !== 1 || manifest[matches[0]].src !== matches[0]) throw Error('Unexpected WASM manifest entry: ' + name);
+  const original = matches[0];
+  const canonical = 'upstream/webspeak/web/' + suffix;
+  const entry = manifest[original];
+  delete manifest[original];
+  manifest[canonical] = {...entry, src:canonical};
+}
+fs.writeFileSync(manifestPath, JSON.stringify(Object.fromEntries(Object.entries(manifest).sort(([a],[b]) => a < b ? -1 : a > b ? 1 : 0)),null,2)+'\n');
+const release={runtime:json('package.json').version,protocol:3,protocolVersions:[3,2,1],capabilities:["account-join/1"],gateway:'0.3.3',commit:'9a12e2ee7b2033118aaf1f3495a3d890f679a6ad',source:'source.tar.gz',base:'/hub-runtime/',status:'development'};
+fs.writeFileSync(path.join(dist,'release.json'),JSON.stringify(release,null,2)+'\n');
+const files=fs.readdirSync(dist,{recursive:true}).filter(p=>fs.statSync(path.join(dist,p)).isFile() && p!=='SHA256SUMS').sort();
+const hash=p=>createHash('sha256').update(fs.readFileSync(p)).digest('hex');
+const sums=files.map(p=>hash(path.join(dist,p))+'  '+p).join('\n')+'\n';
+fs.writeFileSync(path.join(dist,'SHA256SUMS'),sums);
+console.log(release.runtime,'SHA256(SHA256SUMS)',hash(path.join(dist,'SHA256SUMS')));

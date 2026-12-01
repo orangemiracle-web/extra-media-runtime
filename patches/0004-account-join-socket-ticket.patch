@@ -1,0 +1,96 @@
+diff -ruN upstream-original/web/src/composables/useVoiceWebSocket.ts opus-upstream/web/src/composables/useVoiceWebSocket.ts
+--- upstream-original/web/src/composables/useVoiceWebSocket.ts	2026-11-28 07:10:46.307412637 +0000
++++ opus-upstream/web/src/composables/useVoiceWebSocket.ts	2026-11-28 07:14:15.460037235 +0000
+@@ -994,6 +994,24 @@
+     }), audioPreferencesReady);
+   }
+ 
++  /** Isolated runtime only: consume a one-shot account socket token. Never calls /api/join-ticket. */
++  function connectRuntimeAccount(socketToken: string): void {
++    if (!isolatedRuntime) throw new Error("Account join requires the isolated runtime");
++    disconnect(true);
++    // No lastConnection: the token is single use, so reconnectNow() can never replay it.
++    lastConnection = null;
++    identityMaterial.value = "";
++    state.error = "";
++    state.errorCode = "";
++    clearMicrophoneError();
++    clearAudioNotice();
++    state.connecting = true;
++    state.reconnecting = false;
++    state.reconnectAttempt = 0;
++    state.reconnectFailed = false;
++    voiceConnection.startTicket(socketToken, "/p2/voice", audioPreferencesReady);
++  }
++
+   function joinTicketReason(code: string, detail?: unknown): string {
+     const messages: Record<string, string> = {
+       ORIGIN_REJECTED: "请求来源不受信任，请从正确的网站入口重新打开",
+@@ -1539,6 +1557,7 @@
+       } else await ensureMicrophone();
+     },
+     switchRuntimeChannel: (channelId: string) => sendCommandAndWait("switchChannel", { channelId }),
++    connectRuntimeAccount,
+     pluginSession,
+     ...screenShare.api,
+     ws,
+diff -ruN upstream-original/web/src/voice/connection.ts opus-upstream/web/src/voice/connection.ts
+--- upstream-original/web/src/voice/connection.ts	2026-11-28 07:10:46.308206735 +0000
++++ opus-upstream/web/src/voice/connection.ts	2026-11-28 07:14:48.458713761 +0000
+@@ -20,6 +20,8 @@
+   socket: WebSocket | null;
+ }
+ 
++type VoicePath = "/ws/voice" | "/p2/voice";
++
+ // A connection owns its ticket request and socket. UI/media stay with the
+ // caller; invalidate callbacks before letting that caller release its media.
+ export function createVoiceConnection(options: ConnectionOptions) {
+@@ -64,10 +66,12 @@
+     options.onFailure(failure);
+   }
+ 
+-  function openSocket(record: Attempt, ticket: string, voiceEndpoint?: string): void {
++  function openSocket(record: Attempt, ticket: string, voiceEndpoint?: string, path: VoicePath = "/ws/voice"): void {
+     let socketUrl: string;
+     try { if (options.sameOriginOnly && (location.protocol !== "https:" || (voiceEndpoint && new URL(voiceEndpoint).origin !== location.origin))) throw new Error("Invalid gateway origin");
+-      socketUrl = buildVoiceSocketUrl(ticket, voiceEndpoint); }
++      // The account socket path is only reachable from the isolated same-origin runtime.
++      if (path !== "/ws/voice" && (!options.sameOriginOnly || voiceEndpoint)) throw new Error("Invalid gateway path");
++      socketUrl = buildVoiceSocketUrl(ticket, voiceEndpoint, path); }
+     catch (cause) { fail(record, { code: "VOICE_GATEWAY_UNAVAILABLE", cause }); return; }
+     const socket = new WebSocket(socketUrl);
+     record.socket = socket;
+@@ -135,10 +139,22 @@
+       record.timer = setTimeout(() => fail(record, { code: "REQUEST_TIMEOUT" }), 15_000);
+       void requestTicket(record, body, ready);
+     },
++    // A one-shot ticket already issued by the account redeem. It never touches /api/join-ticket.
++    startTicket(ticket: string, path: VoicePath, ready: Promise<void>): void {
++      stop();
++      const record: Attempt = { controller: null, timer: null, socket: null };
++      current = record;
++      record.timer = setTimeout(() => fail(record, { code: "REQUEST_TIMEOUT" }), 15_000);
++      void ready.then(() => {
++        if (!isCurrent(record)) return;
++        clearDeadline(record);
++        openSocket(record, ticket, undefined, path);
++      }).catch((cause: unknown) => fail(record, { code: "REQUEST_FAILED", cause }));
++    },
+   };
+ }
+ 
+-function buildVoiceSocketUrl(ticket: string, endpoint?: string): string {
++function buildVoiceSocketUrl(ticket: string, endpoint?: string, path: VoicePath = "/ws/voice"): string {
+   const securePage = location.protocol === "https:";
+   const base = endpoint ? new URL(endpoint) : new URL(`${securePage ? "https:" : "http:"}//${location.host}`);
+   if ((base.protocol !== "https:" && base.protocol !== "http:") || base.username || base.password
+@@ -146,7 +162,7 @@
+     throw new Error("Invalid voice gateway endpoint");
+   }
+   base.protocol = base.protocol === "https:" ? "wss:" : "ws:";
+-  base.pathname = "/ws/voice";
++  base.pathname = path;
+   base.search = `?ticket=${encodeURIComponent(ticket)}`;
+   return base.toString();
+ }
