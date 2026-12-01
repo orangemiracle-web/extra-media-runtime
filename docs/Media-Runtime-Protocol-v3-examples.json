@@ -1,0 +1,769 @@
+{
+  "protocol": "hub-media",
+  "version": 3,
+  "scenarios": [
+    {
+      "name": "WebRTC：阈值只影响本人指示；混音设置仅确认提交",
+      "frames": [
+        {
+          "v": 3,
+          "instance": "415187e0-676f-4b63-a44c-fc545d69b88a",
+          "epoch": 1,
+          "kind": "request",
+          "id": 1,
+          "generation": 7,
+          "timeoutMs": 15000,
+          "command": {
+            "type": "setVoiceActivationThreshold",
+            "thresholdPermille": 20
+          }
+        },
+        {
+          "v": 3,
+          "instance": "415187e0-676f-4b63-a44c-fc545d69b88a",
+          "epoch": 1,
+          "kind": "reply",
+          "id": 1,
+          "ok": true,
+          "state": {
+            "sessionGeneration": 7,
+            "ready": true,
+            "connection": "connected",
+            "directory": "ready",
+            "channelId": "1",
+            "channels": [
+              {
+                "id": "1",
+                "name": "联调频道",
+                "parentId": null
+              }
+            ],
+            "members": [
+              {
+                "id": "11",
+                "name": "合成成员 A",
+                "channelId": "1",
+                "speaking": false,
+                "muted": false
+              },
+              {
+                "id": "42",
+                "name": "合成成员 B",
+                "channelId": "1",
+                "speaking": false,
+                "muted": false
+              }
+            ],
+            "microphone": "live",
+            "playback": "ready",
+            "error": null,
+            "cleanup": "idle",
+            "transport": "webrtc",
+            "noiseSuppression": {
+              "level": "standard",
+              "browser": true,
+              "rnnoise": false
+            },
+            "voiceActivation": {
+              "thresholdPermille": 20,
+              "effect": "self_indicator"
+            },
+            "serverImages": {
+              "bannerUrl": "https://media.example.invalid/static/approved/cover.webp",
+              "hostButtonIconUrl": null
+            },
+            "receiveMix": [
+              {
+                "memberId": "42",
+                "gain": 1,
+                "locallyMuted": false,
+                "appliedGain": null,
+                "status": "staged"
+              }
+            ]
+          }
+        },
+        {
+          "v": 3,
+          "instance": "415187e0-676f-4b63-a44c-fc545d69b88a",
+          "epoch": 1,
+          "kind": "request",
+          "id": 2,
+          "generation": 7,
+          "timeoutMs": 15000,
+          "command": {
+            "type": "setMemberReceiveGain",
+            "memberId": "42",
+            "gain": 2.5
+          }
+        },
+        {
+          "v": 3,
+          "instance": "415187e0-676f-4b63-a44c-fc545d69b88a",
+          "epoch": 1,
+          "kind": "reply",
+          "id": 2,
+          "ok": true,
+          "state": {
+            "sessionGeneration": 7,
+            "ready": true,
+            "connection": "connected",
+            "directory": "ready",
+            "channelId": "1",
+            "channels": [
+              {
+                "id": "1",
+                "name": "联调频道",
+                "parentId": null
+              }
+            ],
+            "members": [
+              {
+                "id": "11",
+                "name": "合成成员 A",
+                "channelId": "1",
+                "speaking": false,
+                "muted": false
+              },
+              {
+                "id": "42",
+                "name": "合成成员 B",
+                "channelId": "1",
+                "speaking": false,
+                "muted": false
+              }
+            ],
+            "microphone": "live",
+            "playback": "ready",
+            "error": null,
+            "cleanup": "idle",
+            "transport": "webrtc",
+            "noiseSuppression": {
+              "level": "standard",
+              "browser": true,
+              "rnnoise": false
+            },
+            "voiceActivation": {
+              "thresholdPermille": 20,
+              "effect": "self_indicator"
+            },
+            "serverImages": {
+              "bannerUrl": "https://media.example.invalid/static/approved/cover.webp",
+              "hostButtonIconUrl": null
+            },
+            "receiveMix": [
+              {
+                "memberId": "42",
+                "gain": 2.5,
+                "locallyMuted": false,
+                "appliedGain": null,
+                "status": "submitted"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "WSS：预存、首个播放节点生效、静音中改值、解除后恢复",
+      "frames": [
+        {
+          "v": 3,
+          "instance": "415187e0-676f-4b63-a44c-fc545d69b88a",
+          "epoch": 1,
+          "kind": "request",
+          "id": 1,
+          "generation": 7,
+          "timeoutMs": 15000,
+          "command": {
+            "type": "setMemberReceiveGain",
+            "memberId": "42",
+            "gain": 2.5
+          }
+        },
+        {
+          "v": 3,
+          "instance": "415187e0-676f-4b63-a44c-fc545d69b88a",
+          "epoch": 1,
+          "kind": "reply",
+          "id": 1,
+          "ok": true,
+          "state": {
+            "sessionGeneration": 7,
+            "ready": true,
+            "connection": "connected",
+            "directory": "ready",
+            "channelId": "1",
+            "channels": [
+              {
+                "id": "1",
+                "name": "联调频道",
+                "parentId": null
+              }
+            ],
+            "members": [
+              {
+                "id": "11",
+                "name": "合成成员 A",
+                "channelId": "1",
+                "speaking": false,
+                "muted": false
+              },
+              {
+                "id": "42",
+                "name": "合成成员 B",
+                "channelId": "1",
+                "speaking": false,
+                "muted": false
+              }
+            ],
+            "microphone": "live",
+            "playback": "ready",
+            "error": null,
+            "cleanup": "idle",
+            "transport": "wss",
+            "noiseSuppression": {
+              "level": "standard",
+              "browser": true,
+              "rnnoise": false
+            },
+            "voiceActivation": {
+              "thresholdPermille": 8,
+              "effect": "send_gate"
+            },
+            "serverImages": {
+              "bannerUrl": "https://media.example.invalid/static/approved/cover.webp",
+              "hostButtonIconUrl": null
+            },
+            "receiveMix": [
+              {
+                "memberId": "42",
+                "gain": 2.5,
+                "locallyMuted": false,
+                "appliedGain": null,
+                "status": "staged"
+              }
+            ]
+          }
+        },
+        {
+          "v": 3,
+          "instance": "415187e0-676f-4b63-a44c-fc545d69b88a",
+          "epoch": 1,
+          "kind": "state",
+          "state": {
+            "sessionGeneration": 7,
+            "ready": true,
+            "connection": "connected",
+            "directory": "ready",
+            "channelId": "1",
+            "channels": [
+              {
+                "id": "1",
+                "name": "联调频道",
+                "parentId": null
+              }
+            ],
+            "members": [
+              {
+                "id": "11",
+                "name": "合成成员 A",
+                "channelId": "1",
+                "speaking": false,
+                "muted": false
+              },
+              {
+                "id": "42",
+                "name": "合成成员 B",
+                "channelId": "1",
+                "speaking": false,
+                "muted": false
+              }
+            ],
+            "microphone": "live",
+            "playback": "ready",
+            "error": null,
+            "cleanup": "idle",
+            "transport": "wss",
+            "noiseSuppression": {
+              "level": "standard",
+              "browser": true,
+              "rnnoise": false
+            },
+            "voiceActivation": {
+              "thresholdPermille": 8,
+              "effect": "send_gate"
+            },
+            "serverImages": {
+              "bannerUrl": "https://media.example.invalid/static/approved/cover.webp",
+              "hostButtonIconUrl": null
+            },
+            "receiveMix": [
+              {
+                "memberId": "42",
+                "gain": 2.5,
+                "locallyMuted": false,
+                "appliedGain": 2.5,
+                "status": "applied"
+              }
+            ]
+          }
+        },
+        {
+          "v": 3,
+          "instance": "415187e0-676f-4b63-a44c-fc545d69b88a",
+          "epoch": 1,
+          "kind": "request",
+          "id": 2,
+          "generation": 7,
+          "timeoutMs": 15000,
+          "command": {
+            "type": "setMemberReceiveMuted",
+            "memberId": "42",
+            "muted": true
+          }
+        },
+        {
+          "v": 3,
+          "instance": "415187e0-676f-4b63-a44c-fc545d69b88a",
+          "epoch": 1,
+          "kind": "reply",
+          "id": 2,
+          "ok": true,
+          "state": {
+            "sessionGeneration": 7,
+            "ready": true,
+            "connection": "connected",
+            "directory": "ready",
+            "channelId": "1",
+            "channels": [
+              {
+                "id": "1",
+                "name": "联调频道",
+                "parentId": null
+              }
+            ],
+            "members": [
+              {
+                "id": "11",
+                "name": "合成成员 A",
+                "channelId": "1",
+                "speaking": false,
+                "muted": false
+              },
+              {
+                "id": "42",
+                "name": "合成成员 B",
+                "channelId": "1",
+                "speaking": false,
+                "muted": false
+              }
+            ],
+            "microphone": "live",
+            "playback": "ready",
+            "error": null,
+            "cleanup": "idle",
+            "transport": "wss",
+            "noiseSuppression": {
+              "level": "standard",
+              "browser": true,
+              "rnnoise": false
+            },
+            "voiceActivation": {
+              "thresholdPermille": 8,
+              "effect": "send_gate"
+            },
+            "serverImages": {
+              "bannerUrl": "https://media.example.invalid/static/approved/cover.webp",
+              "hostButtonIconUrl": null
+            },
+            "receiveMix": [
+              {
+                "memberId": "42",
+                "gain": 2.5,
+                "locallyMuted": true,
+                "appliedGain": 0,
+                "status": "applied"
+              }
+            ]
+          }
+        },
+        {
+          "v": 3,
+          "instance": "415187e0-676f-4b63-a44c-fc545d69b88a",
+          "epoch": 1,
+          "kind": "request",
+          "id": 3,
+          "generation": 7,
+          "timeoutMs": 15000,
+          "command": {
+            "type": "setMemberReceiveGain",
+            "memberId": "42",
+            "gain": 1.5
+          }
+        },
+        {
+          "v": 3,
+          "instance": "415187e0-676f-4b63-a44c-fc545d69b88a",
+          "epoch": 1,
+          "kind": "reply",
+          "id": 3,
+          "ok": true,
+          "state": {
+            "sessionGeneration": 7,
+            "ready": true,
+            "connection": "connected",
+            "directory": "ready",
+            "channelId": "1",
+            "channels": [
+              {
+                "id": "1",
+                "name": "联调频道",
+                "parentId": null
+              }
+            ],
+            "members": [
+              {
+                "id": "11",
+                "name": "合成成员 A",
+                "channelId": "1",
+                "speaking": false,
+                "muted": false
+              },
+              {
+                "id": "42",
+                "name": "合成成员 B",
+                "channelId": "1",
+                "speaking": false,
+                "muted": false
+              }
+            ],
+            "microphone": "live",
+            "playback": "ready",
+            "error": null,
+            "cleanup": "idle",
+            "transport": "wss",
+            "noiseSuppression": {
+              "level": "standard",
+              "browser": true,
+              "rnnoise": false
+            },
+            "voiceActivation": {
+              "thresholdPermille": 8,
+              "effect": "send_gate"
+            },
+            "serverImages": {
+              "bannerUrl": "https://media.example.invalid/static/approved/cover.webp",
+              "hostButtonIconUrl": null
+            },
+            "receiveMix": [
+              {
+                "memberId": "42",
+                "gain": 1.5,
+                "locallyMuted": true,
+                "appliedGain": 0,
+                "status": "applied"
+              }
+            ]
+          }
+        },
+        {
+          "v": 3,
+          "instance": "415187e0-676f-4b63-a44c-fc545d69b88a",
+          "epoch": 1,
+          "kind": "request",
+          "id": 4,
+          "generation": 7,
+          "timeoutMs": 15000,
+          "command": {
+            "type": "setMemberReceiveMuted",
+            "memberId": "42",
+            "muted": false
+          }
+        },
+        {
+          "v": 3,
+          "instance": "415187e0-676f-4b63-a44c-fc545d69b88a",
+          "epoch": 1,
+          "kind": "reply",
+          "id": 4,
+          "ok": true,
+          "state": {
+            "sessionGeneration": 7,
+            "ready": true,
+            "connection": "connected",
+            "directory": "ready",
+            "channelId": "1",
+            "channels": [
+              {
+                "id": "1",
+                "name": "联调频道",
+                "parentId": null
+              }
+            ],
+            "members": [
+              {
+                "id": "11",
+                "name": "合成成员 A",
+                "channelId": "1",
+                "speaking": false,
+                "muted": false
+              },
+              {
+                "id": "42",
+                "name": "合成成员 B",
+                "channelId": "1",
+                "speaking": false,
+                "muted": false
+              }
+            ],
+            "microphone": "live",
+            "playback": "ready",
+            "error": null,
+            "cleanup": "idle",
+            "transport": "wss",
+            "noiseSuppression": {
+              "level": "standard",
+              "browser": true,
+              "rnnoise": false
+            },
+            "voiceActivation": {
+              "thresholdPermille": 8,
+              "effect": "send_gate"
+            },
+            "serverImages": {
+              "bannerUrl": "https://media.example.invalid/static/approved/cover.webp",
+              "hostButtonIconUrl": null
+            },
+            "receiveMix": [
+              {
+                "memberId": "42",
+                "gain": 1.5,
+                "locallyMuted": false,
+                "appliedGain": 1.5,
+                "status": "applied"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "读取服务器图片：封面已批准，Host Button 字段未转发，getState 成功",
+      "frames": [
+        {
+          "v": 3,
+          "instance": "415187e0-676f-4b63-a44c-fc545d69b88a",
+          "epoch": 1,
+          "kind": "request",
+          "id": 1,
+          "generation": 7,
+          "timeoutMs": 15000,
+          "command": {
+            "type": "getState"
+          }
+        },
+        {
+          "v": 3,
+          "instance": "415187e0-676f-4b63-a44c-fc545d69b88a",
+          "epoch": 1,
+          "kind": "reply",
+          "id": 1,
+          "ok": true,
+          "state": {
+            "sessionGeneration": 7,
+            "ready": true,
+            "connection": "connected",
+            "directory": "ready",
+            "channelId": "1",
+            "channels": [
+              {
+                "id": "1",
+                "name": "联调频道",
+                "parentId": null
+              }
+            ],
+            "members": [
+              {
+                "id": "11",
+                "name": "合成成员 A",
+                "channelId": "1",
+                "speaking": false,
+                "muted": false
+              },
+              {
+                "id": "42",
+                "name": "合成成员 B",
+                "channelId": "1",
+                "speaking": false,
+                "muted": false
+              }
+            ],
+            "microphone": "live",
+            "playback": "ready",
+            "error": null,
+            "cleanup": "idle",
+            "transport": "webrtc",
+            "noiseSuppression": {
+              "level": "standard",
+              "browser": true,
+              "rnnoise": false
+            },
+            "voiceActivation": {
+              "thresholdPermille": 20,
+              "effect": "self_indicator"
+            },
+            "serverImages": {
+              "bannerUrl": "https://media.example.invalid/static/approved/cover.webp",
+              "hostButtonIconUrl": null
+            },
+            "receiveMix": [
+              {
+                "memberId": "42",
+                "gain": 2.5,
+                "locallyMuted": false,
+                "appliedGain": null,
+                "status": "submitted"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "失败：阈值越界、成员离开、旧代次、网关未在期限内确认",
+      "frames": [
+        {
+          "v": 3,
+          "instance": "415187e0-676f-4b63-a44c-fc545d69b88a",
+          "epoch": 1,
+          "kind": "request",
+          "id": 1,
+          "generation": 7,
+          "timeoutMs": 15000,
+          "command": {
+            "type": "setVoiceActivationThreshold",
+            "thresholdPermille": 81
+          }
+        },
+        {
+          "v": 3,
+          "instance": "415187e0-676f-4b63-a44c-fc545d69b88a",
+          "epoch": 1,
+          "kind": "reply",
+          "id": 1,
+          "ok": false,
+          "code": "invalid_command"
+        },
+        {
+          "v": 3,
+          "instance": "415187e0-676f-4b63-a44c-fc545d69b88a",
+          "epoch": 1,
+          "kind": "request",
+          "id": 2,
+          "generation": 7,
+          "timeoutMs": 15000,
+          "command": {
+            "type": "setMemberReceiveGain",
+            "memberId": "99",
+            "gain": 2
+          }
+        },
+        {
+          "v": 3,
+          "instance": "415187e0-676f-4b63-a44c-fc545d69b88a",
+          "epoch": 1,
+          "kind": "reply",
+          "id": 2,
+          "ok": false,
+          "code": "invalid_state"
+        },
+        {
+          "v": 3,
+          "instance": "415187e0-676f-4b63-a44c-fc545d69b88a",
+          "epoch": 1,
+          "kind": "request",
+          "id": 3,
+          "generation": 6,
+          "timeoutMs": 15000,
+          "command": {
+            "type": "setMemberReceiveGain",
+            "memberId": "42",
+            "gain": 2
+          }
+        },
+        {
+          "v": 3,
+          "instance": "415187e0-676f-4b63-a44c-fc545d69b88a",
+          "epoch": 1,
+          "kind": "reply",
+          "id": 3,
+          "ok": false,
+          "code": "retired"
+        },
+        {
+          "v": 3,
+          "instance": "415187e0-676f-4b63-a44c-fc545d69b88a",
+          "epoch": 1,
+          "kind": "request",
+          "id": 4,
+          "generation": 7,
+          "timeoutMs": 15000,
+          "command": {
+            "type": "setMemberReceiveGain",
+            "memberId": "42",
+            "gain": 2
+          }
+        },
+        {
+          "v": 3,
+          "instance": "415187e0-676f-4b63-a44c-fc545d69b88a",
+          "epoch": 1,
+          "kind": "reply",
+          "id": 4,
+          "ok": false,
+          "code": "timeout"
+        }
+      ]
+    },
+    {
+      "name": "同一 iframe 刷新，新握手后的首个待命快照",
+      "frames": [
+        {
+          "v": 3,
+          "instance": "dd138610-80ae-4a2c-a353-5f20d1c48112",
+          "epoch": 2,
+          "kind": "state",
+          "state": {
+            "sessionGeneration": 0,
+            "ready": true,
+            "connection": "idle",
+            "directory": "idle",
+            "channelId": null,
+            "channels": [],
+            "members": [],
+            "microphone": "idle",
+            "playback": "idle",
+            "error": null,
+            "cleanup": "idle",
+            "transport": "unknown",
+            "noiseSuppression": {
+              "level": "strong",
+              "browser": null,
+              "rnnoise": null
+            },
+            "voiceActivation": {
+              "thresholdPermille": 8,
+              "effect": null
+            },
+            "serverImages": {
+              "bannerUrl": null,
+              "hostButtonIconUrl": null
+            },
+            "receiveMix": []
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -15,3 +15,5 @@ node upstream/webspeak/node_modules/typescript/bin/tsc -p "$stage/tsconfig.json"
 mkdir -p .build/gateway
 rm -rf -- .build/gateway/dist
 mv "$stage/dist" .build/gateway/dist
+ln -sfn "$root/upstream/webspeak/node_modules" .build/gateway/node_modules
+cp upstream/webspeak/package.json .build/gateway/package.json
