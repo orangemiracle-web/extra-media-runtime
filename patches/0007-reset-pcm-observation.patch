@@ -1,0 +1,48 @@
+diff --git a/web/src/composables/useVoiceWebSocket.ts b/web/src/composables/useVoiceWebSocket.ts
+--- a/web/src/composables/useVoiceWebSocket.ts
++++ b/web/src/composables/useVoiceWebSocket.ts
+@@ -215,6 +215,7 @@
+   // The embedded entry owns its own ephemeral media state, independent of the official page.
+   const directoryReceived = ref(false);
+   const socketAudioObserved = ref(false);
++  const runtimePeerRevision = ref(0);
+   let rtcAvailable = false;
+   let cleanupPromise: Promise<void> = Promise.resolve();
+   const pendingCaptures = new Set<Promise<void>>();
+@@ -375,7 +376,11 @@
+       return micStream ? { context: getAudioCtx(), stream: micStream,
+         processedStream: microphoneCapture?.processedStream ?? micStream } : null;
+     },
+-    stopPcm: stopCaptureGraph,
++    stopPcm() {
++      // A later fallback needs evidence from a frame after this RTC attempt.
++      socketAudioObserved.value = false;
++      stopCaptureGraph();
++    },
+     muted: () => microphoneMuted.value,
+     inputVolume: () => inputVolume.value,
+     accompanimentActive: () => accompanimentActive.value,
+@@ -389,9 +394,13 @@
+       sessionTrace.record("webrtc.media", { state: "active" });
+       syncWebRtcMemberVolumes();
+     },
+-    onConnectionState(stateName) { sessionTrace.record("webrtc.connection", { state: stateName }); },
++    onConnectionState(stateName) {
++      runtimePeerRevision.value++;
++      sessionTrace.record("webrtc.connection", { state: stateName });
++    },
+     async onFallback(reason, isCurrent) {
+       if (!isCurrent()) return;
++      runtimePeerRevision.value++;
+       sessionTrace.record("webrtc.fallback", { code: safeClientErrorCode(reason) || "WEBRTC_UNAVAILABLE" });
+       setAudioNotice("WEBRTC_FALLBACK", `实时语音（WebRTC）不可用（错误代码：${safeClientErrorCode(reason) || "WEBRTC_UNAVAILABLE"}），已切换为兼容传输：延迟与音质可能下降`);
+       try { await startMicrophone(); }
+@@ -1628,6 +1637,8 @@
+       }
+     },
+     runtimeMedia() {
++      // Peer creation, network state and fallback can precede the next RTP stats sample.
++      void runtimePeerRevision.value;
+       const track = micStream?.getAudioTracks()[0];
+       return {
+         track: track?.readyState, pending: pendingCaptures.size > 0,

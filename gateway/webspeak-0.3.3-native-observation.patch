@@ -1,0 +1,348 @@
+--- a/src/server/join-ticket.ts
++++ b/src/server/join-ticket.ts
+@@ -45,6 +45,11 @@
+     return stored.payload;
+   }
+ 
++  get empty(): boolean {
++    this.prune(Date.now());
++    return this.tickets.size === 0;
++  }
++
+   private prune(now: number): void {
+     for (const [token, stored] of this.tickets) {
+       if (stored.expiresAt <= now) this.tickets.delete(token);
+--- a/src/server/teamspeak-adapter.ts
++++ b/src/server/teamspeak-adapter.ts
+@@ -123,10 +123,11 @@
+     return this.detectedProtocol;
+   }
+ 
+-  async disconnect(): Promise<void> {
++  async disconnect(confirm = false): Promise<void> {
+     try {
+       await this.client.disconnect();
+-    } catch {
++    } catch (error) {
++      if (confirm) throw error;
+       // Teardown must remain safe when the transport has already gone away.
+     }
+   }
+--- a/src/server/teamspeak-sdk.ts
++++ b/src/server/teamspeak-sdk.ts
+@@ -163,6 +163,14 @@
+     return Number(this.sdkClient?.clientID ?? 0);
+   }
+ 
++  observedSelf(): { uid: string; channelId: string } | null {
++    const client = this.sdkClient;
++    if (!client || client.view.status !== "live" || !client.clientID) return null;
++    const self = client.view.clients.get(client.clientID);
++    if (!self?.uid || !self.channelID || !client.view.channels.has(self.channelID)) return null;
++    return { uid: self.uid, channelId: String(self.channelID) };
++  }
++
+   channelID(): bigint {
+     return this.sdkClient?.channelID ?? 0n;
+   }
+--- a/src/server/ts-client.ts
++++ b/src/server/ts-client.ts
+@@ -559,6 +559,10 @@
+     await tsClientMove(this.client, clientId, channelId, password);
+   }
+ 
++  observedSelf(): { uid: string; channelId: string } | null {
++    return this.connected ? this.client?.observedSelf() ?? null : null;
++  }
++
+   getClientId(): number {
+     // The SDK learns the real client id during the welcome sequence, before
+     // TSClient.connect() resumes. Reading it from the SDK prevents the first
+@@ -614,12 +618,12 @@
+     return this.connected;
+   }
+ 
+-  async disconnect(): Promise<void> {
++  async disconnect(confirm = false): Promise<void> {
+     this.connectionGeneration++;
+     this.connected = false;
+     this.selfLeaveReasonId = null;
+     try {
+-      if (this.adapter) await this.adapter.disconnect();
++      if (this.adapter) await this.adapter.disconnect(confirm);
+     } finally {
+       this.accelerationClient?.close();
+       this.accelerationClient = null;
+--- a/src/server/voice-bridge.integration.test.ts
++++ b/src/server/voice-bridge.integration.test.ts
+@@ -309,9 +309,11 @@
+   const closed = waitForBridgeSocketClose(f.socket, f.wss);
+   f.socket.close();
+   await closed;
++  // The native lookup honors cancellation immediately; its eventual reply cannot dial.
+   completeLookup([{ address: "127.0.0.1", family: 4 }]);
+   await nextTurn();
+   assert.equal(dial.mock.callCount(), 0);
++  assert.equal(f.bridge.isDrained(), true);
+   assert.equal(f.bridge.getActiveCount(), 0);
+   assert.equal(f.wss.clients.size, 0);
+ });
+@@ -609,3 +611,39 @@
+  assert.equal((await reply).requestId,"provided");
+  assert.ok(!JSON.stringify(f.messages).includes("creator-provided"));
+ });
++
++test("drain waits for TeamSpeak cleanup after the browser leaves", {timeout:5000}, async t => {
++  const f = await fixture(t, {autoReconnect:false,createEncoder:stubEncoder});
++  let release!: () => void, started!: () => void;
++  const closed = new Promise<void>(resolve => { release = resolve; });
++  const closing = new Promise<void>(resolve => { started = resolve; });
++  f.sdk.disconnect = async () => { started(); await closed; f.sdk.disconnected = true; };
++  const socketsClosed = waitForBridgeSocketClose(f.socket, f.wss);
++  f.socket.close();
++  await closing;
++  assert.equal(f.entries.size, 0);
++  assert.equal(f.bridge.isDrained(), false);
++  release();
++  await socketsClosed;
++  await nextTurn();
++  assert.equal(f.bridge.isDrained(), true);
++});
++
++test("a dial which settles after teardown keeps drain closed and releases its late resource", {timeout:5000}, async t => {
++  const sdk = new TeamSpeakStub();
++  let release!: () => void, started!: () => void;
++  const delayed = new Promise<void>(resolve => {release=resolve;});
++  const dialing = new Promise<void>(resolve => {started=resolve;});
++  sdk.connect = async () => {started(); await delayed; sdk.disconnected=false;};
++  const f = await fixture(t, {autoReconnect:false,waitForFirstMessage:false,createEncoder:stubEncoder,
++    createTeamSpeakClient:() => sdk as unknown as TSClient});
++  await dialing;
++  if (f.socket.readyState === WebSocket.CONNECTING) await once(f.socket,"open");
++  const closed=waitForBridgeSocketClose(f.socket,f.wss);
++  f.socket.close(); await closed; await nextTurn();
++  assert.equal(f.bridge.getActiveCount(),0);
++  assert.equal(f.bridge.isDrained(),false);
++  release(); await nextTurn();
++  assert.equal(sdk.disconnected,true);
++  assert.equal(f.bridge.isDrained(),true);
++});
+--- a/src/server/voice-bridge.ts
++++ b/src/server/voice-bridge.ts
+@@ -196,7 +196,10 @@
+       const connectAbort = autoReconnect ? undefined : new AbortController();
+       const session = this.sessionManager.admit(entryId, async (reason) => {
+         connectAbort?.abort();
+-        if (entry) await this.cleanupEntry(entry, reason);
++        if (entry) {
++          try { await this.cleanupEntry(entry, reason); }
++          catch (error) { this.cleanupUnknown = true; throw error; }
++        }
+       });
+       if (!session) {
+         this.logger.warn({ max: this.sessionManager.maxSessions }, "Max clients reached");
+@@ -292,6 +295,32 @@
+         return;
+       }
+ 
++      // Only the dedicated authenticated account proxy requests these frames.
++      // Never use the display tree, which can synthesize a default channel.
++      if (req.headers["x-account-observe"] === "1" && !autoReconnect) {
++        const publish = () => {
++          if (this.entries.get(entryId) !== entry || ws.readyState !== WebSocket.OPEN) return;
++          const self = session.state === "connected" ? tsClient.observedSelf() : null;
++          ws.send(JSON.stringify({ type: "accountNativeSelf", self, observedAt: Date.now() }));
++        };
++        const invalidated = (event: {id: number}) => {
++          if (event.id === tsClient.getClientId() && ws.readyState === WebSocket.OPEN) {
++            ws.send(JSON.stringify({ type: "accountNativeSelf", self: null, observedAt: Date.now() }));
++          }
++        };
++        tsClient.on("directorySnapshot", publish);
++        tsClient.on("clientMoved", invalidated);
++        tsClient.on("clientLeave", invalidated);
++        const timer = setInterval(publish, 500);
++        timer.unref();
++        ws.once("close", () => {
++          clearInterval(timer);
++          tsClient.off("directorySnapshot", publish);
++          tsClient.off("clientMoved", invalidated);
++          tsClient.off("clientLeave", invalidated);
++        });
++      }
++
+       let initialStateSent = false;
+       let serverInfoGeneration = 0;
+       let hasConnectedOnce = false;
+@@ -355,7 +384,7 @@
+       const resetDirectoryForReconnect = () => {
+         tsReady = false;
+         events.reset();
+-        void this.stopWebRtc(entry!);
++        void this.trackOperation(() => this.stopWebRtc(entry!));
+         initialStateSent = false;
+       };
+ 
+@@ -456,7 +485,7 @@
+         entry!.reconnectTimer.unref?.();
+       };
+ 
+-      const connectTeamSpeak = async (isReconnect: boolean): Promise<void> => {
++      const connectTeamSpeak = (isReconnect: boolean): Promise<void> => this.trackOperation(async () => {
+         try {
+           await tsClient.connect(connectAbort?.signal);
+           connectAbort?.signal.throwIfAborted();
+@@ -474,7 +503,12 @@
+             this.logger.debug({ entryId, err: error instanceof Error ? error.message : String(error) }, "Could not discover existing TeamSpeak screen streams");
+           });
+         } catch (error: unknown) {
+-          if (connectAbort?.signal.aborted) return;
++          if (connectAbort?.signal.aborted) {
++            if (tsClient.isConnected()) {
++              try { await tsClient.disconnect(true); } catch { this.cleanupUnknown = true; }
++            }
++            return;
++          }
+           const normalized = normalizeTeamSpeakError(error);
+           const failureCode = clientConnectionFailureCode(normalized, serverPassword);
+           entry!.connectionFailureCode = failureCode;
+@@ -500,7 +534,7 @@
+           }
+           failReconnect(normalized);
+         }
+-      };
++      });
+ 
+       const events = new SessionEventCoordinator({
+         state: entry, client: tsClient, nickname, requestedChannel: channelName,
+@@ -599,11 +633,11 @@
+             return;
+           }
+           const { sdp, muted, accompanimentActive } = webRtcMessage.payload;
+-          void this.handleWebRtcOffer(entry!, { ...sdp, muted, accompanimentActive }, sendJson);
++          void this.trackOperation(() => this.handleWebRtcOffer(entry!, { ...sdp, muted, accompanimentActive }, sendJson));
+           return;
+         }
+         if (webRtcMessage?.type === "webrtcStop") {
+-          void this.stopWebRtc(entry!);
++          void this.trackOperation(() => this.stopWebRtc(entry!));
+           return;
+         }
+         const screenShareMessage = parseScreenShareMessage(rawMessage);
+@@ -695,6 +729,20 @@
+     await new Promise<void>((resolve) => {
+       try { wss.close(() => resolve()); } catch { resolve(); }
+     });
++  }
++
++  private pendingOperations = 0;
++  private cleanupUnknown = false;
++
++  private async trackOperation<T>(work: () => Promise<T>): Promise<T> {
++    this.pendingOperations++;
++    try { return await work(); }
++    finally { this.pendingOperations--; }
++  }
++
++  isDrained(): boolean {
++    return !this.cleanupUnknown && this.pendingOperations === 0 && this.sessionManager.activeCount === 0 &&
++      this.entries.size === 0 && this.wss?.clients.size === 0;
+   }
+ 
+   getActiveCount(): number {
+@@ -777,7 +825,7 @@
+     entry.whisperActive = false;
+     entry.channelTree = [];
+     entry.members.clear();
+-    try { await entry.tsClient.disconnect(); } catch { /* disconnect is intentionally idempotent */ }
++    try { await entry.tsClient.disconnect(this.options.autoReconnect === false); } catch { this.cleanupUnknown = true; }
+     // Preserve WebSocketServer's close listener, which removes this socket
+     // from its clients set and allows server shutdown to finish.
+     entry.ws.removeAllListeners("message");
+@@ -869,7 +917,7 @@
+       ? entry.tsClient.setAccompanimentActive(false).catch(() => undefined)
+       : Promise.resolve();
+     if (!peer) { await restoreInput; return; }
+-    try { await peer.close(); } catch { /* peer teardown is idempotent */ }
++    try { await peer.close(); } catch { this.cleanupUnknown = true; }
+     await restoreInput;
+     if (entry.webrtcGeneration === generation) {
+       try { Object.assign(entry.audio, peer.getStats()); } catch { /* diagnostics must not abort cleanup */ }
+@@ -901,11 +949,13 @@
+       if (isCurrent()) this.logger.warn({ entryId: entry.id, muted, err: error instanceof Error ? error.message : String(error) }, "Could not synchronize initial microphone mute state");
+     }
+     if (!isCurrent()) return;
++    let constructingPeer = false;
+     let peer: WebRtcAudioSession | null = null;
+     const isCurrentPeer = (): boolean => isCurrent() && peer !== null && entry.webrtc === peer;
+     try {
+       const publicAddresses = await resolveVoiceMediaAddresses(config.publicHost || entry.webrtcPublicHost, config.ipv6Enabled === true);
+       if (!isCurrent()) return;
++      constructingPeer = true;
+       peer = this.createWebRtcSession({
+         connectionId: entry.id,
+         publicAddresses,
+@@ -923,10 +973,11 @@
+           if (isCurrentPeer()) sendJson({ type: "voiceActivity", clientIds });
+         },
+       });
++      constructingPeer = false;
+       entry.webrtc = peer;
+       const answer = await peer.createAnswer({ type: offer.type, sdp: offer.sdp });
+       if (!isCurrentPeer()) {
+-        try { await peer.close(); } catch { /* a replaced peer may already be closed */ }
++        try { await peer.close(); } catch { this.cleanupUnknown = true; }
+         return;
+       }
+       if (config.mappedAddressOnly) {
+@@ -948,8 +999,9 @@
+       sendJson({ type: "webrtcAnswer", payload: { sdp: answer } });
+       this.logger.info({ entryId: entry.id }, "WebRTC audio negotiation completed");
+     } catch (error: unknown) {
++      if (constructingPeer) this.cleanupUnknown = true;
+       if (entry.webrtc === peer) entry.webrtc = null;
+-      try { await peer?.close(); } catch { /* best effort */ }
++      try { await peer?.close(); } catch { this.cleanupUnknown = true; }
+       if (isCurrent()) {
+         try { await entry.tsClient.setAccompanimentActive(false); } catch { /* best effort */ }
+         if (!isCurrent()) return;
+--- a/src/server/voice-gateway.ts
++++ b/src/server/voice-gateway.ts
+@@ -22,6 +22,7 @@
+ export interface VoiceGatewayServer {
+   start(): Promise<{ host: string; port: number }>;
+   stop(): Promise<void>;
++  isDrained(): boolean;
+ }
+ 
+ export function createVoiceGatewayServer(options: VoiceGatewayServerOptions): VoiceGatewayServer {
+@@ -97,6 +98,7 @@
+         server.listen(options.port, options.host);
+       });
+     },
++    isDrained() { return tickets.empty && bridge.isDrained(); },
+     async stop(): Promise<void> {
+       await bridge.shutdown();
+       await new Promise<void>((resolve) => {
+--- a/src/server/voice-bridge.ts
++++ b/src/server/voice-bridge.ts
+@@ -301,7 +301,18 @@
+         const publish = () => {
+           if (this.entries.get(entryId) !== entry || ws.readyState !== WebSocket.OPEN) return;
+           const self = session.state === "connected" ? tsClient.observedSelf() : null;
+-          ws.send(JSON.stringify({ type: "accountNativeSelf", self, observedAt: Date.now() }));
++          const now = Date.now();
++          let transport: "webrtc" | "wss" | null = null;
++          let mediaAt: number | null = null;
++          if (entry && session.state === "connected") {
++            // An offer or allocated peer does not establish a working media route.
++            // Report actual RTP arrival or a Gateway voice packet sent over WSS.
++            try {
++              mediaAt = entry.webrtc ? entry.webrtc.getStats().webrtcIngressRtpLastAt : entry.audio.egressSentLastAt;
++              if (mediaAt !== null && mediaAt <= now && mediaAt >= now - 1500) transport = entry.webrtc ? "webrtc" : "wss";
++            } catch { /* Optional telemetry never interrupts media or channel observations. */ }
++          }
++          ws.send(JSON.stringify({ type: "accountNativeSelf", self, observedAt: now, transport, mediaAt }));
+         };
+         const invalidated = (event: {id: number}) => {
+           if (event.id === tsClient.getClientId() && ws.readyState === WebSocket.OPEN) {

@@ -1,0 +1,36 @@
+--- a/src/server/webrtc-audio.ts
++++ b/src/server/webrtc-audio.ts
+@@ -37,6 +37,8 @@
+ // change it in the admin console before enabling WebRTC.
+ export interface WebRtcAudioOptions {
+   enabled: boolean;
++  /** Dedicated NAT deployment: publish only the operator's mapped IPv4 candidates. */
++  mappedAddressOnly?: boolean;
+   publicHost?: string;
+   ipv6Enabled?: boolean;
+   stunServer?: string;
+--- a/src/server/voice-bridge.ts
++++ b/src/server/voice-bridge.ts
+@@ -923,6 +923,22 @@
+         try { await peer.close(); } catch { /* a replaced peer may already be closed */ }
+         return;
+       }
++      if (config.mappedAddressOnly) {
++        // Keep werift's native gathering, socket ownership and close semantics.
++        // The browser can reach only the one-to-one UDP mapping on this node.
++        const lines = answer.sdp.split(/\r?\n/);
++        const mapped = lines.filter(line => {
++          if (!line.startsWith("a=candidate:")) return false;
++          const [, component, protocol, , host, , , type] = line.trim().split(/\s+/);
++          return component === "1" && protocol?.toLowerCase() === "udp" &&
++            type === "host" && publicAddresses.includes(host);
++        });
++        if (mapped.length === 0) throw new Error("No mapped UDP candidate");
++        const [, , , , address, port] = mapped[0].split(/\s+/);
++        answer.sdp = lines.filter(line => !line.startsWith("a=candidate:") || mapped.includes(line))
++          .map(line => line.startsWith("c=IN IP4 ") ? "c=IN IP4 " + address :
++            line.replace(/^m=audio \d+ /, "m=audio " + port + " ")).join("\r\n");
++      }
+       sendJson({ type: "webrtcAnswer", payload: { sdp: answer } });
+       this.logger.info({ entryId: entry.id }, "WebRTC audio negotiation completed");
+     } catch (error: unknown) {

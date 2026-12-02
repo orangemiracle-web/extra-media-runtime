@@ -8,6 +8,7 @@ trap 'rm -rf -- "$stage"' EXIT
 out="$stage/extra-media-runtime"
 mkdir -p "$out/upstream/webspeak"
 if [[ -d .git || -f .git ]]; then
+  [[ -z $(git ls-files --others --exclude-standard -- patches protocol runtime gateway scripts) ]] || { echo "Commit untracked Runtime build inputs before packaging" >&2; exit 1; }
   git diff --quiet HEAD -- . || { echo "Commit source changes before packaging corresponding source" >&2; exit 1; }
   git archive HEAD | tar -x -C "$out"
   (cd "$out" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) > "$stage/manifest"

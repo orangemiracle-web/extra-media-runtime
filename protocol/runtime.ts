@@ -1,5 +1,5 @@
 import { ProtocolError, type Command, type ErrorCode, type ProtocolVersion, type RuntimeAdapter } from './types.ts';
-import { accountJoinCapability, closeTransfers, confirmationError, exact, isMemberControl, duration, errorCode, lease, natural, positive, protocol, record,
+import { accountJoinCapability, rtcNegotiationCapability, closeTransfers, confirmationError, exact, isMemberControl, duration, errorCode, lease, natural, positive, protocol, record,
   requireOrigin, scoped, selectVersion, send, uuid, validCapabilities, validCommand, validJoinOffer, validState, type Scope } from './wire.ts';
 
 export function startRuntimeBridge({ parentOrigin, adapter, accountJoin = false }:
@@ -8,7 +8,7 @@ export function startRuntimeBridge({ parentOrigin, adapter, accountJoin = false 
   requireOrigin(parentOrigin);
   if (hostWindow.parent === hostWindow) throw new ProtocolError('unavailable');
   const instance = crypto.randomUUID();
-  let handshake: { challenge: string; version: ProtocolVersion } | null = null;
+  let handshake: { challenge: string; version: ProtocolVersion; granted: string[] } | null = null;
   let active: { port: MessagePort; close(): void } | undefined;
   let disposed = false;
   let hidden = false;
@@ -20,20 +20,21 @@ export function startRuntimeBridge({ parentOrigin, adapter, accountJoin = false 
     active = undefined;
     old?.close();
   }
-  function bind(port: MessagePort, scope: Scope) {
+  function bind(port: MessagePort, scope: Scope, granted: string[]) {
     retire();
     const pending = new Map<number, { abort(code: ErrorCode): void; command: Command }>();
     let highest = 0;
     let stopped = false;
     function emit(payload: Record<string, unknown>) { if (!stopped) send(port, scope, payload); }
     function snapshot() {
-      const {noiseSuppression, voiceActivation, serverImages, receiveMix, ...base} = adapter.snapshot(scope.version);
+      const {noiseSuppression, voiceActivation, serverImages, receiveMix, rtcNegotiating, ...base} = adapter.snapshot(scope.version);
       const state = {
         ...base,
+        ...(granted.includes(rtcNegotiationCapability) ? {rtcNegotiating: rtcNegotiating === true} : {}),
         ...(scope.version >= 2 ? {noiseSuppression:noiseSuppression ?? null} : {}),
         ...(scope.version === 3 ? {voiceActivation, serverImages, receiveMix} : {}),
       };
-      if (!validState(state, scope.version)) throw new ProtocolError('operation_failed');
+      if (!validState(state, scope.version, granted)) throw new ProtocolError('operation_failed');
       // The adapter may use reactive objects. Build plain structured-cloneable values.
       return {...state, channels:state.channels.map(c => ({id:c.id, name:c.name, parentId:c.parentId})),
         members:state.members.map(m => ({id:m.id, name:m.name, channelId:m.channelId, speaking:m.speaking, muted:m.muted})),
@@ -166,8 +167,10 @@ export function startRuntimeBridge({ parentOrigin, adapter, accountJoin = false 
       // Account mode requires the parent to offer account-join/1 independently of the protocol version.
       const offered = m.capabilities === undefined ? [] : validCapabilities(m.capabilities) ? m.capabilities : null;
       if (version && offered && (!accountJoin || offered.includes(accountJoinCapability))) {
-        handshake = {challenge, version};
-        post({kind:'hello', v:version, challenge, ...(accountJoin ? {capabilities:[accountJoinCapability]} : {})});
+        const granted = offered.filter(name => name === accountJoinCapability && accountJoin ||
+          name === rtcNegotiationCapability && version === 3);
+        handshake = {challenge, version, granted};
+        post({kind:'hello', v:version, challenge, ...(granted.length ? {capabilities:granted} : {})});
       } else {
         handshake = null;
         post({kind:'reject', code:'incompatible_version', challenge});
@@ -180,13 +183,13 @@ export function startRuntimeBridge({ parentOrigin, adapter, accountJoin = false 
       }
       // The bind must confirm exactly what the hello granted.
       const agreed = m.capabilities === undefined ? [] : validCapabilities(m.capabilities) ? m.capabilities : null;
-      const confirmed = agreed && (accountJoin ? agreed.length === 1 && agreed[0] === accountJoinCapability : agreed.length === 0);
-      const {challenge, version} = handshake;
+      const {challenge, version, granted} = handshake;
+      const confirmed = agreed && agreed.length === granted.length && agreed.every(name => granted.includes(name));
       handshake = null;
       if (m.v !== version || !confirmed) {
         post({kind:'reject', code:'incompatible_version', challenge}); closeTransfers(event); return;
       }
-      bind(event.ports[0]!, {version, instance, epoch:m.epoch});
+      bind(event.ports[0]!, {version, instance, epoch:m.epoch}, granted);
     } else if (m.kind === 'reject' && handshake && m.challenge === handshake.challenge && m.instance === instance) {
       handshake = null; retire();
     }

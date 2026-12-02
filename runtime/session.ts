@@ -69,7 +69,7 @@ export function useRuntimeSession({ accountJoin = false, serverImageMap = new Ma
     const media = voice.runtimeMedia();
     const noise = voice.runtimeNoiseSuppression();
     const fingerprint = [media.track, media.pending, media.context, media.output?.paused,
-      media.peer?.connectionState, noise.level, noise.browser, noise.rnnoise].join('/');
+      media.peer?.connectionState, media.peer?.signalingState, media.peer?.iceConnectionState, noise.level, noise.browser, noise.rnnoise].join('/');
     if (fingerprint !== mediaFingerprint) {
       mediaFingerprint = fingerprint;
       mediaVersion.value++;
@@ -85,7 +85,7 @@ export function useRuntimeSession({ accountJoin = false, serverImageMap = new Ma
     sampling = true;
     try {
       const report = await peer.getStats();
-      if (turn !== owner || peer !== voice.runtimeMedia().peer) return;
+      if (turn !== owner || peer !== voice.runtimeMedia().peer || peer.connectionState !== 'connected') return;
       let selected = false;
       let packets = 0;
       report.forEach(stat => {
@@ -176,7 +176,6 @@ export function useRuntimeSession({ accountJoin = false, serverImageMap = new Ma
     const denied = /NOTALLOWED|SECURITYERROR|PERMISSION/.test(micError);
     let microphone: RuntimeSnapshot['microphone'] = 'idle';
     let playback: RuntimeSnapshot['playback'] = 'idle';
-    let transport: Transport = 'unknown';
     if (connected) {
       if (denied) microphone = 'denied';
       else if (micError || media.track === 'ended') microphone = 'failed';
@@ -186,15 +185,13 @@ export function useRuntimeSession({ accountJoin = false, serverImageMap = new Ma
       if (media.context === 'suspended' || voice.state.audioNoticeCode === 'PLAYBACK_BLOCKED') playback = 'blocked';
       else if (playbackFailure.value) playback = 'failed';
       else if (media.output ? !media.output.paused : !media.peer && media.context === 'running') playback = 'ready';
-      if (media.peer) transport = rtcConfirmed.value ? 'webrtc' : 'unknown';
-      else if (voice.socketAudioObserved.value) transport = 'wss';
     }
     const noise = voice.runtimeNoiseSuppression();
     return {
       noiseSuppression: connected ? noise : {level: noise.level, browser: null, rnnoise: null},
       sessionGeneration: generation.value, ready: true, connection: connection.value, cleanup: cleanup.value,
       directory: connected ? voice.directoryReceived.value ? 'ready' : 'loading' : 'idle',
-      channelId, channels, members, microphone, playback, transport,
+      channelId, channels, members, microphone, playback, transport:mixTransport(),
       error: connection.value === 'failed' ? 'connection_failed' : connection.value === 'interrupted' ? 'connection_lost'
         : denied && connected ? 'permission_denied' : microphone === 'failed' || playback === 'failed' ? 'media_failed' : null,
     };
@@ -202,7 +199,11 @@ export function useRuntimeSession({ accountJoin = false, serverImageMap = new Ma
 
   const v3Snapshot = computed<RuntimeSnapshotV3>(() => {
     const base = snapshot.value;
-    const transport = mixTransport();
+    const transport = base.transport;
+    const peer = voice.runtimeMedia().peer;
+    const rtcNegotiating = base.connection === 'connected' && transport === 'unknown' &&
+      // The native controller creates this peer for its media offer after a live microphone is available.
+      !!peer && (peer.connectionState === 'new' || peer.connectionState === 'connecting');
     const members: RuntimeSnapshot['members'] = [];
     const receiveMix: MemberReceiveState[] = [];
     const seen = new Set<number>();
@@ -218,7 +219,7 @@ export function useRuntimeSession({ accountJoin = false, serverImageMap = new Ma
     const effect = transport === 'webrtc' ? 'self_indicator' : transport === 'wss' ? 'send_gate' : null;
     const source = base.connection === 'connected' ? voice.serverInfo.value?.bannerUrl : null;
     return {
-      ...base, transport, noiseSuppression: base.noiseSuppression ?? null, members, receiveMix,
+      ...base, rtcNegotiating, noiseSuppression: base.noiseSuppression ?? null, members, receiveMix,
       voiceActivation: { thresholdPermille: Math.round(voice.voxThreshold.value * 1000), effect },
       serverImages: serverImagesFor(source, serverImageMap),
     };

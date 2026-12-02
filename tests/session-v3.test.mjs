@@ -40,12 +40,14 @@ test('session keeps v1/v2 IDs, projects reactive v3 controls and separates manua
   });
   const source = 'https://assets.example.invalid/banner.png';
   const display = 'https://media.example.invalid/approved/cover.webp';
+  const observedPeer = shallowRef(null);
+  let sampleMedia;
   const v = {
     state:reactive({connected:false,tsClientId:1,microphoneErrorCode:'',audioNoticeCode:''}),
     ws:shallowRef(null), voxThreshold:ref(.008),serverInfo:shallowRef(null),
     channels:reactive([]),speakingIds:new Set(),microphoneMuted:ref(false),directoryReceived:ref(false),
     socketAudioObserved:ref(true),
-    runtimeMedia:()=>({track:'live',pending:false,context:'running',output:null,peer:null}),
+    runtimeMedia:()=>({track:'live',pending:false,context:'running',output:null,peer:observedPeer.value}),
     runtimeNoiseSuppression:()=>({level:'off',browser:false,rnnoise:false}),
     checkSupport:()=>false,runtimeCleanup:()=>Promise.resolve(),
     connect(){queueMicrotask(()=>{v.state.connected=true;});},
@@ -57,7 +59,7 @@ test('session keeps v1/v2 IDs, projects reactive v3 controls and separates manua
   };
   const priorWindow=Object.getOwnPropertyDescriptor(globalThis,'window');
   const priorFetch=globalThis.fetch;
-  globalThis.window={setInterval,clearInterval};
+  globalThis.window={setInterval(fn){sampleMedia=fn;return 1;},clearInterval(){}};
   globalThis.fetch=async path=>{
     assert.equal(path,'/api/public-config');
     return Response.json({version:'0.3.3',initialized:true,accessMode:'fixed'});
@@ -106,7 +108,35 @@ test('session keeps v1/v2 IDs, projects reactive v3 controls and separates manua
   await assert.rejects(execute({type:'setMemberReceiveGain',memberId:'entry-7',gain:2.5}),{code:'timeout'});
   v.serverInfo.value={bannerUrl:source+'?unapproved=1'};
   await nextTick();assert.equal(states.at(-1).serverImages.bannerUrl,null);
+  // A signaling-only connection cannot select the path. The current native peer, selected pair
+  // and audio packets belong to this media generation. Keep the clock deterministic.
+  v.socketAudioObserved.value=false;
+  assert.equal(adapter.snapshot(3).transport,'unknown');
+  assert.equal(adapter.snapshot(3).rtcNegotiating,false);
+  let selected=false, packets=2;
+  const peer={connectionState:'new',async getStats(){
+    return new Map([['pair',{type:'candidate-pair',state:selected?'succeeded':'in-progress'}],
+      ['transport',{type:'transport',selectedCandidatePairId:'pair'}],
+      ['audio',{type:'outbound-rtp',kind:'audio',packetsSent:packets}]]);
+  }};
+  observedPeer.value=peer;
+  assert.equal(adapter.snapshot(3).rtcNegotiating,true);
+  assert.equal(adapter.snapshot(3).transport,'unknown');
+  const sample=async()=>{sampleMedia();await new Promise(resolve=>setImmediate(resolve));};
+  peer.connectionState='connected';await sample();
+  assert.equal(adapter.snapshot(3).rtcNegotiating,false);
+  assert.equal(adapter.snapshot(3).transport,'unknown');
+  selected=true;await sample();
+  assert.equal(adapter.snapshot(3).transport,'unknown');
+  packets++;await sample();
+  assert.equal(adapter.snapshot(3).transport,'webrtc');
+  observedPeer.value=null;
+  assert.equal(adapter.snapshot(3).transport,'unknown');
+  v.socketAudioObserved.value=true;
+  assert.equal(adapter.snapshot(3).transport,'wss');
   await execute({type:'disconnect'});await nextTick();
+  assert.equal(adapter.snapshot(3).transport,'unknown');
+  assert.equal(adapter.snapshot(3).rtcNegotiating,false);
   assert.deepEqual(adapter.snapshot(3).receiveMix,[]);
   assert.equal(adapter.snapshot(3).voiceActivation.thresholdPermille,32);
   assert.deepEqual(adapter.snapshot(3).serverImages,{bannerUrl:null,hostButtonIconUrl:null});

@@ -26,7 +26,7 @@ for (const name of ['rnnoise.wasm','rnnoise_simd.wasm']) {
   manifest[canonical] = {...entry, src:canonical};
 }
 fs.writeFileSync(manifestPath, JSON.stringify(Object.fromEntries(Object.entries(manifest).sort(([a],[b]) => a < b ? -1 : a > b ? 1 : 0)),null,2)+'\n');
-const release={runtime:json('package.json').version,protocol:3,protocolVersions:[3,2,1],capabilities:["account-join/1"],gateway:'0.3.3',commit:'9a12e2ee7b2033118aaf1f3495a3d890f679a6ad',source:'source.tar.gz',base:'/hub-runtime/',status:'development'};
+const release={runtime:json('package.json').version,protocol:3,protocolVersions:[3,2,1],capabilities:["account-join/1","rtc-negotiation/1"],gateway:'0.3.3',commit:'9a12e2ee7b2033118aaf1f3495a3d890f679a6ad',source:'source.tar.gz',base:'/hub-runtime/',status:'development'};
 fs.writeFileSync(path.join(dist,'release.json'),JSON.stringify(release,null,2)+'\n');
 const files=fs.readdirSync(dist,{recursive:true}).filter(p=>fs.statSync(path.join(dist,p)).isFile() && p!=='SHA256SUMS').sort();
 const hash=p=>createHash('sha256').update(fs.readFileSync(p)).digest('hex');

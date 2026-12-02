@@ -1,5 +1,5 @@
 import { ProtocolError, type AccountJoinOffer, type Command, type ErrorCode, type ProtocolVersion, type RuntimeSnapshot } from './types.ts';
-import { accountJoinCapability, closeTransfers, confirmationError, exact, validImageUrl, defaultTimeout, duration, errorCode, lease, positive, protocol, record,
+import { accountJoinCapability, rtcNegotiationCapability, closeTransfers, confirmationError, exact, validImageUrl, defaultTimeout, duration, errorCode, lease, positive, protocol, record,
   protocolVersion, requireOrigin, scoped, send, uuid, validCapabilities, validCommand, validJoinOffer, validState, type Scope } from './wire.ts';
 
 interface Options {
@@ -23,7 +23,7 @@ export function createHubClient({frame,runtimeOrigin,onState,onError,timeoutMs =
   const hostWindow = window;
   requireOrigin(runtimeOrigin);
   if (!duration(timeoutMs)) throw new RangeError('Invalid timeout');
-  if (!validCapabilities(capabilities) || capabilities.some(c => c !== accountJoinCapability)) throw new RangeError('Unsupported capability');
+  if (!validCapabilities(capabilities) || capabilities.some(c => c !== accountJoinCapability && c !== rtcNegotiationCapability)) throw new RangeError('Unsupported capability');
   if (!Array.isArray(versions) || !versions.length || [...versions].some(v => !protocolVersion(v))) {
     throw new RangeError('Unsupported protocol version');
   }
@@ -104,7 +104,7 @@ export function createHubClient({frame,runtimeOrigin,onState,onError,timeoutMs =
       if (m.kind === 'ping') { watchdog.heard(); send(port, scope, {kind:'pong'}); return; }
       if (m.kind === 'pong') { watchdog.heard(); return; }
       if (m.kind === 'retire') { lost(); return; }
-      if (m.kind === 'state' && (version !== 3 || exact(m, ['v','instance','epoch','kind','state'])) && validState(m.state, version)) {
+      if (m.kind === 'state' && (version !== 3 || exact(m, ['v','instance','epoch','kind','state'])) && validState(m.state, version, granted)) {
         if (generation !== null && m.state.sessionGeneration < generation) return;
         clearTimeout(handshakeTimer);
         generation = m.state.sessionGeneration;
@@ -122,7 +122,7 @@ export function createHubClient({frame,runtimeOrigin,onState,onError,timeoutMs =
         op.reject(generation !== null && op.generation < generation ? 'retired' : m.code);
         return;
       }
-      if (m.ok === true && validState(m.state, version)) {
+      if (m.ok === true && validState(m.state, version, granted)) {
         if (generation !== null && m.state.sessionGeneration < generation) { op.reject('retired'); return; }
         const mismatch = confirmationError(op.command, op.generation, m.state);
         if (mismatch) { op.reject(mismatch); return; }
@@ -157,7 +157,7 @@ export function createHubClient({frame,runtimeOrigin,onState,onError,timeoutMs =
     if (m.kind !== 'hello') return;
     // A hello without capabilities is an original v1 runtime: no account join and no silent upgrade.
     const granted = m.capabilities === undefined ? [] : validCapabilities(m.capabilities) ? m.capabilities : null;
-    if (!protocolVersion(m.v) || !versionOffer.includes(m.v) || !granted || granted.some(c => !offer.includes(c))) {
+    if (!protocolVersion(m.v) || !versionOffer.includes(m.v) || !granted || granted.some(c => !offer.includes(c) || (c === rtcNegotiationCapability && m.v !== 3))) {
       post({kind:'reject', instance:m.instance, code:'incompatible_version', challenge});
       retire('incompatible_version'); onError?.('incompatible_version'); return;
     }

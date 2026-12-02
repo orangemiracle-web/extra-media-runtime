@@ -64,6 +64,8 @@ export interface RuntimeSnapshot {
   error: null | 'permission_denied' | 'connection_failed' | 'connection_lost' | 'media_failed' | 'operation_failed';
   cleanup: 'idle' | 'pending' | 'complete' | 'failed';
   transport: 'unknown' | 'webrtc' | 'wss';
+  /** v3 wire only when both peers grant rtc-negotiation/1. */
+  rtcNegotiating?: boolean;
   /** Present on every v2/v3 snapshot and absent on the v1 wire. */
   noiseSuppression?: NoiseSuppressionState;
   /** Only present on Protocol v3. */

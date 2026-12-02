@@ -18,6 +18,7 @@ const oneOf = (s: unknown, values: readonly string[]) => typeof s === 'string' &
 export const errorCode = (s: unknown): s is ErrorCode => oneOf(s, errorCodes);
 // Optional v1 extension. A peer that omits `capabilities` has none; unknown names are never granted.
 export const accountJoinCapability = 'account-join/1';
+export const rtcNegotiationCapability = 'rtc-negotiation/1';
 export const availableVersions = [3, 2, 1] as const;
 export const protocolVersion = (v: unknown): v is ProtocolVersion => v === 1 || v === 2 || v === 3;
 export function selectVersion(versions: unknown): ProtocolVersion | undefined {
@@ -68,6 +69,7 @@ const snapshotKeys = ['sessionGeneration', 'ready', 'connection', 'directory', '
   'members', 'microphone', 'playback', 'error', 'cleanup', 'transport'];
 const v2SnapshotKeys = [...snapshotKeys, 'noiseSuppression'];
 const v3SnapshotKeys = [...v2SnapshotKeys, 'voiceActivation', 'serverImages', 'receiveMix'];
+const negotiatingSnapshotKeys = [...v3SnapshotKeys, 'rtcNegotiating'];
 const keysByVersion = {1:snapshotKeys, 2:v2SnapshotKeys, 3:v3SnapshotKeys};
 // Validate both ends. Reject unexpected properties even on outgoing typed records.
 function directoryArray(s: unknown): s is unknown[] {
@@ -139,8 +141,11 @@ export function confirmationError(command: Command, generation: number, state: R
   } else if (state.noiseSuppression?.level !== command.level) return 'operation_failed';
 }
 
-export function validState(s: unknown, version: ProtocolVersion = 1): s is RuntimeSnapshot {
-  return record(s) && exact(s, keysByVersion[version])
+export function validState(s: unknown, version: ProtocolVersion = 1, capabilities: readonly string[] = []): s is RuntimeSnapshot {
+  const extended = version === 3 && capabilities.includes(rtcNegotiationCapability);
+  return record(s) && exact(s, extended ? negotiatingSnapshotKeys : keysByVersion[version])
+    && (!extended || (typeof s.rtcNegotiating === 'boolean' && (!s.rtcNegotiating ||
+      (s.connection === 'connected' && s.transport === 'unknown'))))
     && (version === 1 || validNoiseState(s.noiseSuppression))
     && natural(s.sessionGeneration) && typeof s.ready === 'boolean'
     && oneOf(s.connection, ['idle','connecting','connected','failed','interrupted','disconnecting'])

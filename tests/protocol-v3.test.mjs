@@ -32,7 +32,7 @@ async function until(predicate) {
 }
 
 // Actual parent/bridge endpoints and real MessagePorts; only WindowProxy and the media adapter are synthetic.
-function bind(t, {versions = [3,2,1], account = false, offer = account, execute, approvedImageUrls,
+function bind(t, {versions = [3,2,1], account = false, offer = account, negotiation = false, execute, approvedImageUrls,
   state = rtc(), supported = [3,2,1]} = {}) {
   const original = globalThis.window;
   const parent = new EventTarget(), runtime = new EventTarget(), frame = new EventTarget();
@@ -62,7 +62,7 @@ function bind(t, {versions = [3,2,1], account = false, offer = account, execute,
   }});
   globalThis.window = parent;
   const client = createHubClient({frame,runtimeOrigin,onState:s => states.push(s),onError:c => failures.push(c),
-    versions, capabilities:offer ? [capability] : [], approvedImageUrls});
+    versions, capabilities:[...(offer ? [capability] : []), ...(negotiation ? ['rtc-negotiation/1'] : [])], approvedImageUrls});
   t.after(() => {
     client.dispose();
     close();
@@ -201,4 +201,30 @@ test('new member settings cannot be confirmed by an old account generation or co
   const timeout=assert.rejects(f.client.request(gain(2),{timeoutMs:30}),error('timeout'));
   await until(()=>complete);await timeout;await until(()=>aborted.aborted);complete();
   const s=await f.client.request({type:'getState'});assert.equal(s.receiveMix[0].gain,2.5);
+});
+
+for (const version of [1, 2, 3]) {
+  test('RTC negotiation observation is scoped to opted-in v3 peers (v' + version + ')', async t => {
+    const state = {...idle(), rtcNegotiating:false};
+    const f = bind(t, {state, account:true, negotiation:true, supported:[version]});
+    await f.ready();
+    assert.equal(f.client.capabilities().includes('rtc-negotiation/1'),version === 3);
+    assert.equal('rtcNegotiating' in f.states.at(-1),version === 3);
+    if (version !== 3) return;
+    f.update({connection:'connected',rtcNegotiating:true});
+    await until(() => f.states.at(-1)?.rtcNegotiating === true);
+    const reply = await f.client.request({type:'getState'});
+    assert.equal(reply.transport,'unknown');
+    assert.equal(reply.rtcNegotiating,true);
+    assert.equal(validState(reply,3),false);
+    for (const change of [{connection:'connecting'}, {transport:'webrtc'}, {rtcNegotiating:'yes'}]) {
+      assert.equal(validState({...reply,...change},3,['rtc-negotiation/1']),false);
+    }
+  });
+}
+test('an old v3 parent receives the original exact snapshot even during negotiation', async t => {
+  const f = bind(t,{state:{...idle(),connection:'connected',rtcNegotiating:true}});
+  await f.ready();
+  assert.equal('rtcNegotiating' in f.states.at(-1),false);
+  assert.ok(validState(f.states.at(-1),3));
 });

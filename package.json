@@ -1,6 +1,6 @@
 {
   "name": "extra-media-runtime",
-  "version": "0.3.0-account-v3.lab.1",
+  "version": "0.3.1-rtc.lab.1",
   "private": true,
   "type": "module",
   "license": "AGPL-3.0-only",
